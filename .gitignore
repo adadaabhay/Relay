@@ -1,0 +1,76 @@
+# Android and Gradle
+.gradle/
+.kotlin/
+build/
+local.properties
+.cxx/
+.externalNativeBuild/
+captures/
+*.apk
+*.aab
+*.apks
+*.hprof
+
+# Windows and .NET
+[Bb]in/
+[Oo]bj/
+[Tt]est[Rr]esults/
+artifacts/
+*.user
+*.suo
+*.pubxml.user
+*.nupkg
+*.msix
+*.msi
+*.exe
+*.dll
+
+# Local settings and signing keys
+.env
+.env.*
+!.env.example
+keystore.properties
+signing.properties
+*.keystore
+*.jks
+*.pfx
+*.p12
+*.pem
+*.key
+*.snk
+
+# Editor and operating system files
+.idea/
+.vs/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+Desktop.ini
+/NUL
+
+# Local planning, research and verification notes
+/plan.md
+/HANDOFF.md
+/brief.md
+/research/
+/evidence/
+/docs/coverage-matrix.md
+
+# Local tests, diagnostics and incomplete transfers
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+*.part
+*.bak
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.pcap
+*.pcapng
+*.dmp
+*.trace

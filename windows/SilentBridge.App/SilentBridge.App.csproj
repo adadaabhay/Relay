@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Windows session host and tray shell entrypoint (UI).
+         Currently structured as a clean cross-target-checkable console host wrapping
+         SilentBridge.App.Session.Listener; a WinForms/WinUI3 tray shell attaches to
+         this host on Windows desktop builds without coupling Listener.cs to UI threads. -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>SilentBridge.App</RootNamespace>
+    <AssemblyName>SilentBridge.App</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SilentBridge.Core\SilentBridge.Core.csproj" />
+  </ItemGroup>
+
+</Project>

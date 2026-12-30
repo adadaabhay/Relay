@@ -1,0 +1,611 @@
+{
+  "schema_version": "silentbridge.v1",
+  "authority": "plan.md#commit-and-recovery",
+  "constants": {
+    "DEFAULT_CHUNK_BYTES": 2097152,
+    "MAX_WINDOW_CHUNKS": 8,
+    "MAX_WINDOW_BYTES": 16777216,
+    "DIGEST_BYTES": 32,
+    "RECEIPT_RETENTION_COUNT": 500,
+    "EVICTION_PROBE_COUNT": 501,
+    "STALLED_STREAM_TIMEOUT_SECONDS": 30,
+    "MAX_RECONNECT_ATTEMPTS": 4,
+    "EMPTY_SHA256_HEX": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "commit_order_steps": [
+    { "step": 1, "actor": "sender", "action": "commit_outbound_id_before_first_offer", "durability": "sqlite_wal_full" },
+    { "step": 2, "actor": "sender", "action": "send_status_query_on_recovery_never_blind_resend", "durability": "network" },
+    { "step": 3, "actor": "receiver", "action": "commit_staging_row_before_writing_bytes", "durability": "sqlite_wal_full" },
+    { "step": 4, "actor": "receiver", "action": "fsync_bytes_before_committing_durable_offset", "durability": "fs_then_sqlite_wal_full" },
+    { "step": 5, "actor": "receiver", "action": "independent_full_sha256_and_fsync_before_prepared", "durability": "fs_verified" },
+    { "step": 6, "actor": "receiver", "action": "commit_prepared_row_before_atomic_publish", "durability": "sqlite_wal_full" },
+    { "step": 7, "actor": "receiver", "action": "recheck_active_consent_then_no_overwrite_publish", "durability": "fs_atomic_rename_or_mediastore_publish" },
+    { "step": 8, "actor": "receiver", "action": "commit_committed_row_evict_beyond_500_send_receipt", "durability": "sqlite_wal_full" }
+  ],
+  "recovery_matrix": [
+    {
+      "id": "crash_before_durable_prepared_valid_prefix",
+      "description": "Crash during staging with valid verified prefix; resume from durable_offset.",
+      "initial": {
+        "db_state": "TRANSFER_STAGING",
+        "durable_offset": 4194304,
+        "bytes_written": 10485760,
+        "total_bytes": 16777216,
+        "staging_exists": true,
+        "prefix_valid": true,
+        "final_exists": false,
+        "consent_valid": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_RESUME",
+        "resume_offset": 4194304,
+        "db_state_after": "TRANSFER_STAGING",
+        "final_object_count": 0,
+        "duplicate_count": 0,
+        "max_uncommitted_loss_bytes": 6291456
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_RESUME",
+        "resume_offset": 4194304,
+        "db_state_after": "TRANSFER_STAGING",
+        "final_object_count": 0,
+        "duplicate_count": 0
+      }
+    },
+    {
+      "id": "crash_before_durable_prepared_zero_offset",
+      "description": "Crash before first durable checkpoint; resume from offset 0.",
+      "initial": {
+        "db_state": "TRANSFER_STAGING",
+        "durable_offset": 0,
+        "bytes_written": 2097152,
+        "total_bytes": 10485760,
+        "staging_exists": true,
+        "prefix_valid": true,
+        "final_exists": false,
+        "consent_valid": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_RESUME",
+        "resume_offset": 0,
+        "db_state_after": "TRANSFER_STAGING",
+        "final_object_count": 0,
+        "duplicate_count": 0
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_RESUME",
+        "resume_offset": 0,
+        "db_state_after": "TRANSFER_STAGING",
+        "final_object_count": 0,
+        "duplicate_count": 0
+      }
+    },
+    {
+      "id": "crash_before_durable_prepared_corrupt_prefix",
+      "description": "Earlier verified prefix altered on disk; must NOT silently resume.",
+      "initial": {
+        "db_state": "TRANSFER_STAGING",
+        "durable_offset": 4194304,
+        "bytes_written": 4194304,
+        "total_bytes": 16777216,
+        "staging_exists": true,
+        "prefix_valid": false,
+        "final_exists": false,
+        "consent_valid": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_CORRUPT_PREFIX",
+        "db_state_after": "TRANSFER_REVIEW",
+        "final_object_count": 0,
+        "duplicate_count": 0
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_CORRUPT_PREFIX",
+        "db_state_after": "TRANSFER_REVIEW",
+        "final_object_count": 0,
+        "duplicate_count": 0
+      }
+    },
+    {
+      "id": "crash_after_prepared_before_rename",
+      "description": "PREPARED durably committed; crash before atomic rename/publish.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": true,
+        "staging_matches_expected": true,
+        "staging_identity": "obj-stage-101",
+        "final_exists": false,
+        "consent_valid": true,
+        "total_bytes": 2097153,
+        "expected_sha256": "2d1100bf1b2a1aa5b37f4f90b3fb81e251ae4c5a0d6b8a9910537ec1bac2b0d4"
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_FINISH_PUBLICATION",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "final_object_count": 1,
+        "duplicate_count": 0,
+        "untracked_staging_count": 0
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_COMMITTED",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "already_committed": true,
+        "final_object_count": 1,
+        "duplicate_count": 0,
+        "untracked_staging_count": 0
+      }
+    },
+    {
+      "id": "crash_after_rename_before_commit_db",
+      "description": "Renamed/published on disk; crash before SQLite COMMITTED row. Must reconcile without blind resend.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": false,
+        "staging_identity": "obj-stage-102",
+        "final_exists": true,
+        "final_identity": "obj-stage-102",
+        "final_size_matches": true,
+        "final_sha256_matches": true,
+        "consent_valid": true,
+        "total_bytes": 2097153,
+        "expected_sha256": "2d1100bf1b2a1aa5b37f4f90b3fb81e251ae4c5a0d6b8a9910537ec1bac2b0d4"
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_FINISH_PUBLICATION",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "final_object_count": 1,
+        "duplicate_count": 0,
+        "untracked_staging_count": 0
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_COMMITTED",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "already_committed": true,
+        "final_object_count": 1,
+        "duplicate_count": 0,
+        "untracked_staging_count": 0
+      }
+    },
+    {
+      "id": "crash_after_commit_before_reply",
+      "description": "COMMITTED durably in SQLite; reply lost in transit. Re-deliver receipt idempotently.",
+      "initial": {
+        "db_state": "TRANSFER_COMMITTED",
+        "has_receipt": true,
+        "consent_valid": true,
+        "total_bytes": 2097153,
+        "expected_sha256": "2d1100bf1b2a1aa5b37f4f90b3fb81e251ae4c5a0d6b8a9910537ec1bac2b0d4"
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_COMMITTED",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "already_committed": true,
+        "final_object_count": 1,
+        "duplicate_count": 0
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_COMMITTED",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "already_committed": true,
+        "final_object_count": 1,
+        "duplicate_count": 0
+      }
+    },
+    {
+      "id": "destination_conflict_other_file",
+      "description": "Different file already exists at destination during PREPARED recovery; never overwrite.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": true,
+        "staging_matches_expected": true,
+        "staging_identity": "obj-stage-103",
+        "final_exists": true,
+        "final_identity": "obj-other-999",
+        "final_size_matches": false,
+        "final_sha256_matches": false,
+        "consent_valid": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_DESTINATION_CONFLICT",
+        "db_state_after": "TRANSFER_REVIEW",
+        "overwrote_destination": false
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_DESTINATION_CONFLICT",
+        "db_state_after": "TRANSFER_REVIEW",
+        "overwrote_destination": false
+      }
+    },
+    {
+      "id": "destination_same_length_changed_contents",
+      "description": "Destination has matching identity and size, but content hash differs.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": false,
+        "staging_identity": "obj-stage-104",
+        "final_exists": true,
+        "final_identity": "obj-stage-104",
+        "final_size_matches": true,
+        "final_sha256_matches": false,
+        "consent_valid": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_CONTENT_MISMATCH",
+        "db_state_after": "TRANSFER_REVIEW",
+        "overwrote_destination": false
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_CONTENT_MISMATCH",
+        "db_state_after": "TRANSFER_REVIEW",
+        "overwrote_destination": false
+      }
+    },
+    {
+      "id": "destination_identical_bytes_different_object",
+      "description": "Destination contains identical bytes and length, but different OS file identity.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": false,
+        "staging_identity": "obj-stage-105",
+        "final_exists": true,
+        "final_identity": "obj-other-555",
+        "final_size_matches": true,
+        "final_sha256_matches": true,
+        "consent_valid": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_IDENTITY_MISMATCH",
+        "db_state_after": "TRANSFER_REVIEW",
+        "overwrote_destination": false
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_IDENTITY_MISMATCH",
+        "db_state_after": "TRANSFER_REVIEW",
+        "overwrote_destination": false
+      }
+    },
+    {
+      "id": "destination_user_moved_file_away",
+      "description": "User moved/deleted published object before commit row landed.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": false,
+        "staging_identity": "obj-stage-106",
+        "final_exists": false,
+        "consent_valid": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_MISSING_OBJECT",
+        "db_state_after": "TRANSFER_REVIEW"
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_MISSING_OBJECT",
+        "db_state_after": "TRANSFER_REVIEW"
+      }
+    },
+    {
+      "id": "mediastore_pending_expired",
+      "description": "Android MediaStore pending item expired or removed prior to publication.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": false,
+        "staging_identity": "mediastore-uri-107",
+        "final_exists": false,
+        "consent_valid": true,
+        "platform_note": "MEDIA_STORE_PENDING expired (F12)"
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_MISSING_OBJECT",
+        "db_state_after": "TRANSFER_REVIEW"
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_MISSING_OBJECT",
+        "db_state_after": "TRANSFER_REVIEW"
+      }
+    },
+    {
+      "id": "consent_revoked_while_prepared",
+      "description": "Peer authorization revoked while in PREPARED; publication MUST be blocked.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": true,
+        "staging_matches_expected": true,
+        "staging_identity": "obj-stage-108",
+        "final_exists": false,
+        "consent_valid": false
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_CONSENT_REVOKED",
+        "db_state_after": "TRANSFER_REVIEW",
+        "final_object_count": 0,
+        "published_despite_revocation": false
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_CONSENT_REVOKED",
+        "db_state_after": "TRANSFER_REVIEW",
+        "final_object_count": 0,
+        "published_despite_revocation": false
+      }
+    },
+    {
+      "id": "locked_destination_during_publish",
+      "description": "Destination sharing/lock violation during publish; never infer locking process name (F09).",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": true,
+        "staging_matches_expected": true,
+        "staging_identity": "obj-stage-109",
+        "final_exists": false,
+        "consent_valid": true,
+        "destination_locked": true
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_LOCKED_DESTINATION",
+        "db_state_after": "TRANSFER_REVIEW",
+        "staging_retained": true,
+        "inferred_locking_process": false
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_REVIEW",
+        "review_reason": "REVIEW_LOCKED_DESTINATION",
+        "db_state_after": "TRANSFER_REVIEW",
+        "staging_retained": true,
+        "inferred_locking_process": false
+      }
+    },
+    {
+      "id": "zero_byte_file_prepared_before_rename",
+      "description": "Valid 0-byte file with 0 chunks and SHA-256('') publishes cleanly once.",
+      "initial": {
+        "db_state": "TRANSFER_PREPARED",
+        "staging_exists": true,
+        "staging_matches_expected": true,
+        "staging_identity": "obj-stage-zero",
+        "final_exists": false,
+        "consent_valid": true,
+        "total_bytes": 0,
+        "total_chunks": 0,
+        "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "expected_run1": {
+        "outcome": "RECOVERY_FINISH_PUBLICATION",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "final_object_count": 1,
+        "duplicate_count": 0
+      },
+      "expected_run2": {
+        "outcome": "RECOVERY_COMMITTED",
+        "db_state_after": "TRANSFER_COMMITTED",
+        "receipt_issued": true,
+        "already_committed": true,
+        "final_object_count": 1,
+        "duplicate_count": 0
+      }
+    }
+  ],
+  "cancel_race_vectors": [
+    {
+      "id": "cancel_before_prepared_from_staging",
+      "initial": { "db_state": "TRANSFER_STAGING", "staging_exists": true, "final_exists": false, "consent_valid": true },
+      "expected_run1": { "recovery_outcome": "RECOVERY_COMPLETE_CANCEL", "cancel_outcome": "CANCEL_COMPLETE", "db_state_after": "TRANSFER_CANCELED", "staging_exists_after": false, "resurrectable": false },
+      "expected_run2": { "recovery_outcome": "RECOVERY_CANCELED", "cancel_outcome": "CANCEL_ALREADY_CANCELED", "db_state_after": "TRANSFER_CANCELED", "staging_exists_after": false, "resurrectable": false }
+    },
+    {
+      "id": "cancel_before_prepared_crash_mid_cleanup",
+      "initial": { "db_state": "TRANSFER_CANCELING", "staging_exists": true, "final_exists": false, "consent_valid": true },
+      "expected_run1": { "recovery_outcome": "RECOVERY_COMPLETE_CANCEL", "cancel_outcome": "CANCEL_COMPLETE", "db_state_after": "TRANSFER_CANCELED", "staging_exists_after": false, "resurrectable": false },
+      "expected_run2": { "recovery_outcome": "RECOVERY_CANCELED", "cancel_outcome": "CANCEL_ALREADY_CANCELED", "db_state_after": "TRANSFER_CANCELED", "staging_exists_after": false, "resurrectable": false }
+    },
+    {
+      "id": "cancel_before_prepared_already_canceled",
+      "initial": { "db_state": "TRANSFER_CANCELED", "staging_exists": false, "final_exists": false, "consent_valid": true },
+      "expected_run1": { "recovery_outcome": "RECOVERY_CANCELED", "cancel_outcome": "CANCEL_ALREADY_CANCELED", "db_state_after": "TRANSFER_CANCELED", "staging_exists_after": false, "resurrectable": false },
+      "expected_run2": { "recovery_outcome": "RECOVERY_CANCELED", "cancel_outcome": "CANCEL_ALREADY_CANCELED", "db_state_after": "TRANSFER_CANCELED", "staging_exists_after": false, "resurrectable": false }
+    },
+    {
+      "id": "cancel_after_prepared_not_renamed_yet",
+      "initial": { "db_state": "TRANSFER_PREPARED", "staging_exists": true, "staging_matches_expected": true, "staging_identity": "obj-c1", "final_exists": false, "consent_valid": true },
+      "expected_run1": { "recovery_outcome": "RECOVERY_FINISH_PUBLICATION", "cancel_outcome": "CANCEL_ALREADY_COMMITTED", "db_state_after": "TRANSFER_COMMITTED", "blind_deleted": false },
+      "expected_run2": { "recovery_outcome": "RECOVERY_COMMITTED", "cancel_outcome": "CANCEL_ALREADY_COMMITTED", "db_state_after": "TRANSFER_COMMITTED", "blind_deleted": false }
+    },
+    {
+      "id": "cancel_after_prepared_already_renamed",
+      "initial": { "db_state": "TRANSFER_PREPARED", "staging_exists": false, "staging_identity": "obj-c2", "final_exists": true, "final_identity": "obj-c2", "final_size_matches": true, "final_sha256_matches": true, "consent_valid": true },
+      "expected_run1": { "recovery_outcome": "RECOVERY_FINISH_PUBLICATION", "cancel_outcome": "CANCEL_ALREADY_COMMITTED", "db_state_after": "TRANSFER_COMMITTED", "blind_deleted": false },
+      "expected_run2": { "recovery_outcome": "RECOVERY_COMMITTED", "cancel_outcome": "CANCEL_ALREADY_COMMITTED", "db_state_after": "TRANSFER_COMMITTED", "blind_deleted": false }
+    },
+    {
+      "id": "cancel_after_committed",
+      "initial": { "db_state": "TRANSFER_COMMITTED", "has_receipt": true, "consent_valid": true },
+      "expected_run1": { "recovery_outcome": "RECOVERY_COMMITTED", "cancel_outcome": "CANCEL_ALREADY_COMMITTED", "db_state_after": "TRANSFER_COMMITTED", "blind_deleted": false },
+      "expected_run2": { "recovery_outcome": "RECOVERY_COMMITTED", "cancel_outcome": "CANCEL_ALREADY_COMMITTED", "db_state_after": "TRANSFER_COMMITTED", "blind_deleted": false }
+    },
+    {
+      "id": "cancel_after_prepared_consent_revoked",
+      "initial": { "db_state": "TRANSFER_PREPARED", "staging_exists": true, "staging_matches_expected": true, "staging_identity": "obj-c3", "final_exists": false, "consent_valid": false },
+      "expected_run1": { "recovery_outcome": "RECOVERY_REVIEW", "cancel_outcome": "CANCEL_REVIEW", "review_reason": "REVIEW_CONSENT_REVOKED", "db_state_after": "TRANSFER_REVIEW" },
+      "expected_run2": { "recovery_outcome": "RECOVERY_REVIEW", "cancel_outcome": "CANCEL_REVIEW", "review_reason": "REVIEW_CONSENT_REVOKED", "db_state_after": "TRANSFER_REVIEW" }
+    },
+    {
+      "id": "cancel_after_prepared_conflict",
+      "initial": { "db_state": "TRANSFER_PREPARED", "staging_exists": false, "staging_identity": "obj-c4", "final_exists": true, "final_identity": "obj-other", "final_size_matches": true, "final_sha256_matches": true, "consent_valid": true },
+      "expected_run1": { "recovery_outcome": "RECOVERY_REVIEW", "cancel_outcome": "CANCEL_REVIEW", "review_reason": "REVIEW_IDENTITY_MISMATCH", "db_state_after": "TRANSFER_REVIEW" },
+      "expected_run2": { "recovery_outcome": "RECOVERY_REVIEW", "cancel_outcome": "CANCEL_REVIEW", "review_reason": "REVIEW_IDENTITY_MISMATCH", "db_state_after": "TRANSFER_REVIEW" }
+    }
+  ],
+  "receipt_eviction_vectors": {
+    "retention_count": 500,
+    "commit_total": 501,
+    "owner_peer_id": "peer-alpha",
+    "foreign_peer_id": "peer-beta",
+    "checks": [
+      { "id": "evicted_first_id", "query_peer": "peer-alpha", "transfer_id": "tx-0001", "same_manifest": true, "expected_outcome": "RECOVERY_REVIEW", "expected_review_reason": "REVIEW_RECEIPT_EVICTED" },
+      { "id": "oldest_retained_id", "query_peer": "peer-alpha", "transfer_id": "tx-0002", "same_manifest": true, "expected_outcome": "RECOVERY_COMMITTED" },
+      { "id": "latest_retained_id", "query_peer": "peer-alpha", "transfer_id": "tx-0501", "same_manifest": true, "expected_outcome": "RECOVERY_COMMITTED" },
+      { "id": "foreign_peer_refused", "query_peer": "peer-beta", "transfer_id": "tx-0501", "same_manifest": true, "expected_outcome": "RECOVERY_REVIEW", "expected_review_reason": "REVIEW_METADATA_CONFLICT" },
+      { "id": "conflicting_manifest_refused", "query_peer": "peer-alpha", "transfer_id": "tx-0501", "same_manifest": false, "expected_outcome": "RECOVERY_REVIEW", "expected_review_reason": "REVIEW_METADATA_CONFLICT" }
+    ]
+  },
+  "changed_source_vectors": [
+    {
+      "id": "unchanged_resumable_source",
+      "seekable": true,
+      "grant_active": true,
+      "is_cloud_placeholder": false,
+      "size_bytes": 10485760,
+      "expected_name_size_mtime_equal": true,
+      "content_fingerprint_matches": true,
+      "expected_prepare_result": "Resumable",
+      "expected_source_mode": "SOURCE_RESUMABLE"
+    },
+    {
+      "id": "changed_bytes_same_name_size_mtime",
+      "seekable": true,
+      "grant_active": true,
+      "is_cloud_placeholder": false,
+      "size_bytes": 10485760,
+      "expected_name_size_mtime_equal": true,
+      "content_fingerprint_matches": false,
+      "changed_byte_offset_after_checkpoint": true,
+      "expected_prepare_result": "Blocked",
+      "expected_error_code": "ERROR_SOURCE_CHANGED",
+      "must_not_silently_resume": true
+    },
+    {
+      "id": "changed_bytes_in_prefix_same_name_size_mtime",
+      "seekable": true,
+      "grant_active": true,
+      "is_cloud_placeholder": false,
+      "size_bytes": 10485760,
+      "expected_name_size_mtime_equal": true,
+      "content_fingerprint_matches": false,
+      "changed_byte_offset_after_checkpoint": false,
+      "expected_prepare_result": "Blocked",
+      "expected_error_code": "ERROR_SOURCE_CHANGED",
+      "must_not_silently_resume": true
+    },
+    {
+      "id": "non_seekable_within_limit",
+      "seekable": false,
+      "grant_active": true,
+      "is_cloud_placeholder": false,
+      "size_bytes": 4194304,
+      "resume_limit_bytes": 16777216,
+      "expected_prepare_result": "RestartOnly",
+      "expected_source_mode": "SOURCE_RESTART_ONLY"
+    },
+    {
+      "id": "non_seekable_exceeds_limit",
+      "seekable": false,
+      "grant_active": true,
+      "is_cloud_placeholder": false,
+      "size_bytes": 20971520,
+      "resume_limit_bytes": 16777216,
+      "expected_prepare_result": "Blocked",
+      "expected_error_code": "ERROR_QUOTA_EXCEEDED"
+    },
+    {
+      "id": "expired_share_uri_grant",
+      "seekable": true,
+      "grant_active": false,
+      "is_cloud_placeholder": false,
+      "size_bytes": 1048576,
+      "expected_prepare_result": "Blocked",
+      "expected_error_code": "ERROR_GRANT_DENIED"
+    },
+    {
+      "id": "cloud_placeholder_no_silent_fetch",
+      "seekable": true,
+      "grant_active": true,
+      "is_cloud_placeholder": true,
+      "size_bytes": 10485760,
+      "expected_prepare_result": "Blocked",
+      "expected_error_code": "ERROR_SOURCE_CHANGED"
+    }
+  ],
+  "interrupt_7gb_vectors": {
+    "total_bytes": 7000000000,
+    "chunk_bytes": 2097152,
+    "total_chunks": 3338,
+    "final_chunk_offset": 6998196224,
+    "final_chunk_length": 1803776,
+    "digest_index_bytes": 106816,
+    "window_chunks": 8,
+    "max_window_bytes": 16777216,
+    "interrupts": [
+      {
+        "label": "10_percent",
+        "target_bytes": 700000000,
+        "durable_chunk_count": 333,
+        "durable_offset_bytes": 698351616,
+        "next_chunk_index": 333,
+        "remaining_bytes": 6301648384,
+        "remaining_chunks": 3005,
+        "uncommitted_tail_bytes": 1648384,
+        "progress_reset_forbidden": true
+      },
+      {
+        "label": "50_percent",
+        "target_bytes": 3500000000,
+        "durable_chunk_count": 1668,
+        "durable_offset_bytes": 3498049536,
+        "next_chunk_index": 1668,
+        "remaining_bytes": 3501950464,
+        "remaining_chunks": 1670,
+        "uncommitted_tail_bytes": 1950464,
+        "progress_reset_forbidden": true
+      },
+      {
+        "label": "90_percent",
+        "target_bytes": 6300000000,
+        "durable_chunk_count": 3004,
+        "durable_offset_bytes": 6299844608,
+        "next_chunk_index": 3004,
+        "remaining_bytes": 700155392,
+        "remaining_chunks": 334,
+        "uncommitted_tail_bytes": 155392,
+        "progress_reset_forbidden": true
+      }
+    ]
+  },
+  "window_corruption_vector": {
+    "description": "Corrupt first of 8 in-flight chunks before verification (F11). Must discard stale stream, retry from durable_offset only for resumable source, never publish bad file.",
+    "durable_offset_before_window": 4194304,
+    "chunk_bytes": 2097152,
+    "window_chunks": 8,
+    "corrupted_chunk_in_window_index": 0,
+    "bytes_written_during_window": 16777216,
+    "expected_ack_status": "ACK_RETRY_FROM",
+    "expected_retry_from_offset": 4194304,
+    "max_uncommitted_loss_bytes": 16777216,
+    "bad_file_published": false
+  },
+  "offline_cancel_ui_label": "Checking status",
+  "blind_resend_control_case": {
+    "description": "Control case documenting why blind resend after rename without StatusQuery produces 2 identical final objects (strictly forbidden).",
+    "final_objects_on_blind_resend": 2,
+    "final_objects_with_wal_recovery": 1
+  }
+}

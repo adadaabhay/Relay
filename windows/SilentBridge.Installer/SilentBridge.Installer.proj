@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.Build.NoTargets/3.7.0">
+  <!--
+    Gate G7 Windows Packaging Manifest Template (NOT executed or published).
+    No production keys or secrets are stored here.
+    To produce a future release bundle once .NET 10 SDK is installed:
+      dotnet publish ..\SilentBridge.App\SilentBridge.App.csproj -c Release -r win-x64 (self-contained false)
+      .\Generate-Checksums.ps1 -ArtifactDir publish_output_dir
+    Optional code signing MUST read cert thumbprint from environment variable SILENTBRIDGE_CERT_THUMBPRINT.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <SilentBridgeVersion>1.0.0-g7-template</SilentBridgeVersion>
+    <SilentBridgeAppId>SilentBridge</SilentBridgeAppId>
+  </PropertyGroup>
+</Project>

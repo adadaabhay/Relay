@@ -1,0 +1,586 @@
+// SilentBridge wire contract (canonical schema).
+// Authority: plan.md#wire-contract, HANDOFF.md G1 1.1, research/constraint-review.md F10.
+//
+// Outer stream framing (NOT part of protobuf bytes):
+//   +------------------+----------------------------+------------------------------+
+//   | frame_type (1 B) | payload_len (4 B, BE u32)  | protobuf Envelope (len B)    |
+//   +------------------+----------------------------+------------------------------+
+//
+// Protocol constants:
+//   PROTOCOL_MAJOR                  = 1
+//   PROTOCOL_MINOR                  = 0
+//   FRAME_HEADER_BYTES              = 5
+//   FRAME_TYPE_ENVELOPE             = 0x01
+//   MAX_FRAME_BYTES                 = 4,194,304  (4 MiB; checked BEFORE allocation)
+//   DEFAULT_CHUNK_BYTES             = 2,097,152  (2 MiB)
+//   MAX_WINDOW_CHUNKS               = 8
+//   MAX_WINDOW_BYTES                = 16,777,216 (16 MiB)
+//   DIGEST_BYTES                    = 32         (SHA-256)
+//   MAX_TEXT_BYTES                  = 32,768     (32 KiB UTF-8)
+//   TEXT_OFFER_TTL_SECONDS          = 60
+//   RECEIPT_RETENTION_COUNT         = 500
+//   MAX_RECONNECT_ATTEMPTS          = 4
+//   STALLED_STREAM_TIMEOUT_SECONDS  = 30
+//   MAX_BROWSE_PAGE_SIZE            = 200
+//
+// G0 standalone probe framing uses the identical 5-byte [type:1][lenBE:4] header
+// and 4 MiB cap with probe-only tags 1..6. Production sessions MUST accept only
+// FRAME_TYPE_ENVELOPE (0x01).
+
+syntax = "proto3";
+
+package silentbridge.v1;
+
+option java_package = "dev.silentbridge.proto.v1";
+option java_multiple_files = true;
+option java_outer_classname = "BridgeProto";
+option csharp_namespace = "SilentBridge.Proto.V1";
+
+// ---------------------------------------------------------------------------
+// Core Enums
+// ---------------------------------------------------------------------------
+
+enum FrameErrorCode {
+  FRAME_ERROR_UNSPECIFIED = 0;
+  INCOMPLETE_HEADER = 1;
+  INCOMPLETE_PAYLOAD = 2;
+  INVALID_FRAME_TYPE = 3;
+  EMPTY_PAYLOAD = 4;
+  OVERSIZED_PAYLOAD = 5;
+  INVALID_PROTOBUF = 6;
+}
+
+enum IncompatibleReason {
+  INCOMPATIBLE_REASON_UNSPECIFIED = 0;
+  INCOMPATIBLE_MAJOR_MISMATCH = 1;
+  INCOMPATIBLE_MISSING_REQUIRED_CAPABILITY = 2;
+  INCOMPATIBLE_INVALID_LIMITS = 3;
+}
+
+enum ErrorCode {
+  ERROR_UNSPECIFIED = 0;
+  ERROR_MAJOR_MISMATCH = 1;
+  ERROR_INVALID_LIMITS = 2;
+  ERROR_UNAUTHORIZED = 3;
+  ERROR_REVOKED = 4;
+  ERROR_INVALID_FRAME = 5;
+  ERROR_INVALID_OFFSET = 6;
+  ERROR_DIGEST_MISMATCH = 7;
+  ERROR_SIZE_CONFLICT = 8;
+  ERROR_DESTINATION_BLOCKED = 9;
+  ERROR_INSUFFICIENT_SPACE = 10;
+  ERROR_SOURCE_CHANGED = 11;
+  ERROR_STALLED_TIMEOUT = 12;
+  ERROR_QUOTA_EXCEEDED = 13;
+  ERROR_EXPIRED = 14;
+  ERROR_GRANT_DENIED = 15;
+  ERROR_INTERNAL = 16;
+}
+
+enum CapabilityFlag {
+  CAP_UNSPECIFIED = 0;
+  CAP_FILE_TRANSFER = 1;
+  CAP_RESUME = 2;
+  CAP_BROWSE = 3;
+  CAP_TEXT_HANDOFF = 4;
+  CAP_DESK_MODE = 5;
+  CAP_CONTROL_DISCRETE = 6;
+  CAP_CONTROL_CONTINUOUS = 7;
+}
+
+enum SourceMode {
+  SOURCE_MODE_UNSPECIFIED = 0;
+  SOURCE_RESUMABLE = 1;
+  SOURCE_RESTART_ONLY = 2;
+}
+
+enum OfferDecision {
+  OFFER_DECISION_UNSPECIFIED = 0;
+  OFFER_ACCEPT = 1;
+  OFFER_RESUME = 2;
+  OFFER_DECLINE = 3;
+  OFFER_WAIT_APPROVAL = 4;
+  OFFER_ALREADY_COMMITTED = 5;
+  OFFER_BLOCKED = 6;
+}
+
+enum AckStatus {
+  ACK_STATUS_UNSPECIFIED = 0;
+  ACK_PROGRESS = 1;
+  ACK_RETRY_FROM = 2;
+  ACK_BLOCKED = 3;
+}
+
+enum TransferState {
+  TRANSFER_UNKNOWN = 0;
+  TRANSFER_OFFERED = 1;
+  TRANSFER_STAGING = 2;
+  TRANSFER_PREPARED = 3;
+  TRANSFER_COMMITTED = 4;
+  TRANSFER_CANCELING = 5;
+  TRANSFER_CANCELED = 6;
+  TRANSFER_REVIEW = 7;
+}
+
+enum RecoveryOutcome {
+  RECOVERY_OUTCOME_UNSPECIFIED = 0;
+  RECOVERY_RESUME = 1;
+  RECOVERY_FINISH_PUBLICATION = 2;
+  RECOVERY_COMMITTED = 3;
+  RECOVERY_COMPLETE_CANCEL = 4;
+  RECOVERY_CANCELED = 5;
+  RECOVERY_REVIEW = 6;
+}
+
+enum ReviewReason {
+  REVIEW_REASON_UNSPECIFIED = 0;
+  REVIEW_DESTINATION_CONFLICT = 1;
+  REVIEW_CONTENT_MISMATCH = 2;
+  REVIEW_IDENTITY_MISMATCH = 3;
+  REVIEW_MISSING_OBJECT = 4;
+  REVIEW_CONSENT_REVOKED = 5;
+  REVIEW_METADATA_CONFLICT = 6;
+  REVIEW_RECEIPT_EVICTED = 7;
+  REVIEW_SOURCE_CHANGED = 8;
+  REVIEW_CORRUPT_PREFIX = 9;
+  REVIEW_LOCKED_DESTINATION = 10;
+}
+
+enum CancelOutcome {
+  CANCEL_OUTCOME_UNSPECIFIED = 0;
+  CANCEL_COMPLETE = 1;
+  CANCEL_ALREADY_CANCELED = 2;
+  CANCEL_ALREADY_COMMITTED = 3;
+  CANCEL_REVIEW = 4;
+}
+
+enum DeskState {
+  DESK_INACTIVE = 0;
+  DESK_ACTIVE = 1;
+  DESK_EXPIRED = 2;
+  DESK_STOPPED = 3;
+}
+
+enum ControlState {
+  CONTROL_INACTIVE = 0;
+  CONTROL_AWAITING_APPROVAL = 1;
+  CONTROL_ACTIVE = 2;
+  CONTROL_PAUSED = 3;
+  CONTROL_STOPPED = 4;
+  CONTROL_EXPIRED = 5;
+}
+
+enum DiscreteAction {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_PLAY_PAUSE = 1;
+  ACTION_NEXT_TRACK = 2;
+  ACTION_PREV_TRACK = 3;
+  ACTION_VOLUME_UP = 4;
+  ACTION_VOLUME_DOWN = 5;
+  ACTION_VOLUME_MUTE = 6;
+  ACTION_SLIDE_NEXT = 7;
+  ACTION_SLIDE_PREV = 8;
+}
+
+enum InputEventKind {
+  INPUT_UNSPECIFIED = 0;
+  INPUT_POINTER_MOVE = 1;
+  INPUT_MOUSE_BUTTON = 2;
+  INPUT_SCROLL = 3;
+  INPUT_KEY = 4;
+  INPUT_RELEASE_ALL = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Envelope (top-level framed payload)
+// ---------------------------------------------------------------------------
+
+message Envelope {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  // Logical channel/transfer correlation; 0 for connection-level control.
+  uint64 stream_id = 3;
+  // Monotonic per direction per connection.
+  uint64 seq_no = 4;
+
+  oneof payload {
+    // Control family (10..19)
+    Hello hello = 10;
+    HelloAck hello_ack = 11;
+    Ping ping = 12;
+    Pong pong = 13;
+    Error error = 14;
+    Goodbye goodbye = 15;
+    PeerSleeping peer_sleeping = 16;
+    RevokeNotice revoke_notice = 17;
+    DeskModeState desk_mode_state = 18;
+
+    // Pairing family (20..29) -- enrollment-only channels cannot carry product data
+    PairRequest pair_request = 20;
+    PairChallenge pair_challenge = 21;
+    PairConfirm pair_confirm = 22;
+    PairResult pair_result = 23;
+
+    // File transfer family (30..39)
+    Offer offer = 30;
+    OfferReply offer_reply = 31;
+    ChunkData chunk_data = 32;
+    ChunkAck chunk_ack = 33;
+    Finish finish = 34;
+    StatusQuery status_query = 35;
+    StatusReply status_reply = 36;
+    Cancel cancel = 37;
+    CancelReply cancel_reply = 38;
+    Receipt receipt = 39;
+
+    // Browse family - G4 (40..49)
+    BrowseListRequest browse_list_request = 40;
+    BrowseListResponse browse_list_response = 41;
+    BrowseOpenRequest browse_open_request = 42;
+    BrowseOpenResponse browse_open_response = 43;
+    BrowseGrantRevoked browse_grant_revoked = 44;
+
+    // Text handoff family - G5 (50..59)
+    TextOffer text_offer = 50;
+    TextAck text_ack = 51;
+
+    // Remote control family - G6 (60..69)
+    ControlSessionRequest control_session_request = 60;
+    ControlSessionResponse control_session_response = 61;
+    ControlDiscreteCommand control_discrete_command = 62;
+    ControlContinuousInput control_continuous_input = 63;
+    ControlStop control_stop = 64;
+    ControlStatus control_status = 65;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Control Family (10..18)
+// ---------------------------------------------------------------------------
+
+message Hello {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  repeated CapabilityFlag capabilities = 3;
+  // Must be in [1, DEFAULT_CHUNK_BYTES (2 MiB)].
+  uint32 max_chunk_bytes = 4;
+  // Must be in [max_chunk_bytes, MAX_WINDOW_BYTES (16 MiB)].
+  uint32 max_window_bytes = 5;
+  // Opaque non-personal session nonce for correlation/replay hygiene.
+  bytes session_nonce = 6;
+  // True only for enrollment-only pairing connections.
+  bool enrollment_only = 7;
+}
+
+message HelloAck {
+  bool accepted = 1;
+  uint32 agreed_major = 2;
+  uint32 agreed_minor = 3;
+  repeated CapabilityFlag agreed_capabilities = 4;
+  uint32 agreed_chunk_bytes = 5;
+  uint32 agreed_window_bytes = 6;
+  IncompatibleReason incompatible_reason = 7;
+  string detail = 8;
+}
+
+message Ping {
+  uint64 nonce = 1;
+  uint64 sent_at_utc_ms = 2;
+}
+
+message Pong {
+  uint64 nonce = 1;
+  uint64 echoed_at_utc_ms = 2;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+  // Optional transfer correlation if error applies to a specific transfer.
+  string transfer_id = 3;
+  bool fatal = 4;
+}
+
+message Goodbye {
+  string reason = 1;
+}
+
+message PeerSleeping {
+  uint64 estimated_wait_ms = 1;
+  string reason = 2;
+}
+
+message RevokeNotice {
+  string reason = 1;
+  uint64 revoked_at_utc_ms = 2;
+}
+
+message DeskModeState {
+  DeskState state = 1;
+  uint64 expires_at_utc_ms = 2;
+  string reason = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Pairing Family (20..23) -- enrollment-only
+// ---------------------------------------------------------------------------
+
+message PairRequest {
+  string invitation_id = 1;
+  // 32-byte SHA-256 fingerprint of sender's TLS identity certificate.
+  bytes device_cert_sha256 = 2;
+  // Opaque non-personal ephemeral challenge nonce.
+  bytes client_nonce = 3;
+  bool uses_qr = 4;
+}
+
+message PairChallenge {
+  string invitation_id = 1;
+  bytes device_cert_sha256 = 2;
+  bytes server_nonce = 3;
+  // Short verification code derived out-of-band for dual user confirmation.
+  string verification_code = 4;
+  uint64 expires_at_utc_ms = 5;
+}
+
+message PairConfirm {
+  string invitation_id = 1;
+  bool approved = 2;
+  bytes transcript_sha256 = 3;
+}
+
+message PairResult {
+  bool paired = 1;
+  ErrorCode error_code = 2;
+  string detail = 3;
+  uint64 paired_at_utc_ms = 4;
+}
+
+// ---------------------------------------------------------------------------
+// File Transfer Family (30..39)
+// ---------------------------------------------------------------------------
+
+message Offer {
+  string transfer_id = 1;
+  // Untrusted sanitized basename only; NEVER an OS absolute path.
+  string display_name = 2;
+  uint64 total_bytes = 3;
+  uint32 chunk_bytes = 4;
+  // Must be 0 if and only if total_bytes == 0.
+  uint64 total_chunks = 5;
+  // 32-byte SHA-256 over concatenated chunk digests (or SHA-256("") for 0-byte file).
+  bytes manifest_sha256 = 6;
+  // 32-byte SHA-256 of complete file bytes when known up front.
+  bytes expected_file_sha256 = 7;
+  SourceMode source_mode = 8;
+  uint64 created_at_utc_ms = 9;
+  optional uint64 resume_limit_bytes = 10;
+  // Optional MIME hint (treated as untrusted metadata).
+  string mime_type_hint = 11;
+}
+
+message OfferReply {
+  string transfer_id = 1;
+  OfferDecision decision = 2;
+  // For OFFER_RESUME, receiver's last verified durable offset.
+  uint64 resume_offset_bytes = 3;
+  ErrorCode error_code = 4;
+  string detail = 5;
+  // Populated when decision == OFFER_ALREADY_COMMITTED.
+  Receipt existing_receipt = 6;
+}
+
+message ChunkData {
+  string transfer_id = 1;
+  uint64 chunk_index = 2;
+  uint64 offset_bytes = 3;
+  // Must be 1..agreed_chunk_bytes. Never sent for a 0-byte file.
+  bytes data = 4;
+  // 32-byte SHA-256 of data.
+  bytes chunk_sha256 = 5;
+}
+
+message ChunkAck {
+  string transfer_id = 1;
+  AckStatus status = 2;
+  // Bytes received/written (may exceed durable_offset while buffered).
+  uint64 bytes_written = 3;
+  // Verified + flushed + SQLite-committed boundary safe for resume after crash.
+  uint64 durable_offset = 4;
+  // For ACK_RETRY_FROM, offset from which sender must restart streaming.
+  uint64 retry_from_offset = 5;
+  ErrorCode error_code = 6;
+  string detail = 7;
+}
+
+message Finish {
+  string transfer_id = 1;
+  uint64 total_bytes = 2;
+  // 32-byte SHA-256 of the complete transferred file.
+  bytes final_file_sha256 = 3;
+  uint64 total_chunks = 4;
+}
+
+message StatusQuery {
+  string transfer_id = 1;
+  // 32-byte manifest digest used to detect ID reuse/metadata conflict.
+  bytes manifest_sha256 = 2;
+}
+
+message StatusReply {
+  string transfer_id = 1;
+  TransferState state = 2;
+  uint64 durable_offset = 3;
+  Receipt receipt = 4;
+  ReviewReason review_reason = 5;
+  ErrorCode error_code = 6;
+  string detail = 7;
+}
+
+message Cancel {
+  string transfer_id = 1;
+  string reason = 2;
+  uint64 requested_at_utc_ms = 3;
+}
+
+message CancelReply {
+  string transfer_id = 1;
+  CancelOutcome outcome = 2;
+  // Populated if transfer was already committed before cancel reconciled.
+  Receipt receipt = 3;
+  ReviewReason review_reason = 4;
+  string detail = 5;
+}
+
+message Receipt {
+  string transfer_id = 1;
+  // 32-byte SHA-256 independently verified over the published object.
+  bytes final_file_sha256 = 2;
+  uint64 total_bytes = 3;
+  uint64 committed_at_utc_ms = 4;
+  bool already_committed = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Browse Family - G4 (40..44) -- opaque handles only, NEVER OS absolute paths
+// ---------------------------------------------------------------------------
+
+message BrowseEntry {
+  string item_id = 1;
+  string name = 2;
+  bool is_directory = 3;
+  uint64 size_bytes = 4;
+  uint64 modified_at_utc_ms = 5;
+}
+
+message BrowseListRequest {
+  string grant_id = 1;
+  string parent_id = 2;
+  string cursor = 3;
+  // Bounded by MAX_BROWSE_PAGE_SIZE (200).
+  uint32 page_size = 4;
+}
+
+message BrowseListResponse {
+  string grant_id = 1;
+  string parent_id = 2;
+  repeated BrowseEntry entries = 3;
+  string next_cursor = 4;
+  uint64 catalog_version = 5;
+  bool access_denied = 6;
+  ErrorCode error_code = 7;
+  string detail = 8;
+}
+
+message BrowseOpenRequest {
+  string grant_id = 1;
+  string item_id = 2;
+}
+
+message BrowseOpenResponse {
+  string grant_id = 1;
+  string item_id = 2;
+  bool allowed = 3;
+  // True when peer must explicitly confirm on device before transfer begins.
+  bool requires_local_confirmation = 4;
+  uint64 size_bytes = 5;
+  bytes manifest_sha256 = 6;
+  ErrorCode error_code = 7;
+  string detail = 8;
+}
+
+message BrowseGrantRevoked {
+  string grant_id = 1;
+  uint64 revoked_at_utc_ms = 2;
+  string reason = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Text Handoff Family - G5 (50..51)
+// ---------------------------------------------------------------------------
+
+message TextOffer {
+  string text_id = 1;
+  // UTF-8 payload strictly bounded by MAX_TEXT_BYTES (32,768).
+  bytes utf8_text = 2;
+  uint64 created_at_utc_ms = 3;
+  // Enforced at TEXT_OFFER_TTL_SECONDS (60 s) on receipt and use.
+  uint64 expires_at_utc_ms = 4;
+  bool marked_sensitive = 5;
+}
+
+message TextAck {
+  string text_id = 1;
+  bool accepted = 2;
+  ErrorCode error_code = 3;
+  string detail = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Remote Control Family - G6 (60..65) -- Capability, unlocked PC approval only
+// ---------------------------------------------------------------------------
+
+message ControlSessionRequest {
+  string session_id = 1;
+  bool request_continuous_input = 2;
+  uint64 requested_duration_ms = 3;
+}
+
+message ControlSessionResponse {
+  string session_id = 1;
+  ControlState state = 2;
+  bool continuous_granted = 3;
+  uint64 expires_at_utc_ms = 4;
+  ErrorCode error_code = 5;
+  string detail = 6;
+}
+
+message ControlDiscreteCommand {
+  string session_id = 1;
+  DiscreteAction action = 2;
+  uint64 sent_at_utc_ms = 3;
+}
+
+message ControlContinuousInput {
+  string session_id = 1;
+  InputEventKind kind = 2;
+  // Relative pointer delta or scroll delta.
+  int32 delta_x = 3;
+  int32 delta_y = 4;
+  // Platform-neutral virtual key or mouse button identifier.
+  uint32 code = 5;
+  bool pressed = 6;
+  uint64 sent_at_utc_ms = 7;
+}
+
+message ControlStop {
+  string session_id = 1;
+  string reason = 2;
+}
+
+message ControlStatus {
+  string session_id = 1;
+  ControlState state = 2;
+  string paused_reason = 3;
+  uint64 remaining_ms = 4;
+}

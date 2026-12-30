@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SilentBridge G0 Probe</string>
+    <string name="status_idle">Idle — choose Send, Accept, Stop, or Verify</string>
+    <string name="status_desc">Current probe status</string>
+    <string name="status_network_fmt">Network: %1$s</string>
+    <string name="local_fp_loading">Loading ephemeral AndroidKeyStore identity…</string>
+    <string name="local_fp_fmt">Local key (%1$s) SHA-256:\n%2$s</string>
+    <string name="hint_host">PC test host IP (user-selected)</string>
+    <string name="hint_port">Port (e.g. 0 for ephemeral server)</string>
+    <string name="hint_expected_fp">Expected peer SHA-256 fingerprint (64 hex)</string>
+    <string name="storage_path_desc">Storage probe comparison path</string>
+    <string name="action_send">Send</string>
+    <string name="action_accept">Accept</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_verify">Verify</string>
+    <string name="action_test_cancel">Test Cancel</string>
+    <string name="action_test_denied">Test Denied</string>
+    <string name="action_exit_info">Exit Info</string>
+    <string name="notif_channel_name">Probe Transfers</string>
+    <string name="notif_channel_desc">Active G0 lifecycle probe transfer notification</string>
+</resources>

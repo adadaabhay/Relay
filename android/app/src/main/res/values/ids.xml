@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="sb_root" type="id" />
+    <item name="sb_status_text" type="id" />
+    <item name="sb_btn_pair_code" type="id" />
+    <item name="sb_btn_pair_qr" type="id" />
+    <item name="sb_btn_connect" type="id" />
+    <item name="sb_btn_stop" type="id" />
+    <item name="sb_btn_revoke" type="id" />
+
+    <!-- G3 ShareActivity stable IDs -->
+    <item name="sb_share_root" type="id" />
+    <item name="sb_share_summary" type="id" />
+    <item name="sb_share_peer_status" type="id" />
+    <item name="sb_share_btn_send" type="id" />
+    <item name="sb_share_btn_cancel" type="id" />
+
+    <!-- G4 BrowseActivity stable IDs -->
+    <item name="sb_browse_root" type="id" />
+    <item name="sb_browse_status" type="id" />
+    <item name="sb_browse_btn_pick_root" type="id" />
+    <item name="sb_browse_btn_next_page" type="id" />
+    <item name="sb_browse_btn_copy" type="id" />
+    <item name="sb_browse_btn_approve_pull" type="id" />
+    <item name="sb_browse_btn_decline_pull" type="id" />
+
+    <!-- G6 RemotePanelActivity stable IDs -->
+    <item name="sb_control_root" type="id" />
+    <item name="sb_control_target" type="id" />
+    <item name="sb_control_status" type="id" />
+    <item name="sb_control_btn_play_pause" type="id" />
+    <item name="sb_control_btn_stop" type="id" />
+</resources>

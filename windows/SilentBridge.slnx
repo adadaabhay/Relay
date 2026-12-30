@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="SilentBridge.Core/SilentBridge.Core.csproj" />
+  <Project Path="SilentBridge.App/SilentBridge.App.csproj" />
+  <Project Path="SilentBridge.Tests/SilentBridge.Tests.csproj" />
+</Solution>

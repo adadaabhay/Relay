@@ -1,0 +1,1014 @@
+{
+  "schema_version": "silentbridge.v1",
+  "authority": "plan.md#wire-contract",
+  "protocol_constants": {
+    "PROTOCOL_MAJOR": 1,
+    "PROTOCOL_MINOR": 0,
+    "FRAME_HEADER_BYTES": 5,
+    "FRAME_TYPE_ENVELOPE": 1,
+    "MAX_FRAME_BYTES": 4194304,
+    "DEFAULT_CHUNK_BYTES": 2097152,
+    "MAX_WINDOW_CHUNKS": 8,
+    "MAX_WINDOW_BYTES": 16777216,
+    "DIGEST_BYTES": 32,
+    "MAX_TEXT_BYTES": 32768,
+    "TEXT_OFFER_TTL_SECONDS": 60,
+    "RECEIPT_RETENTION_COUNT": 500,
+    "MAX_RECONNECT_ATTEMPTS": 4,
+    "STALLED_STREAM_TIMEOUT_SECONDS": 30,
+    "MAX_BROWSE_PAGE_SIZE": 200,
+    "EMPTY_SHA256_HEX": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "framing_vectors": [
+    {
+      "id": "valid_ping",
+      "file": "frames/valid_ping.bin",
+      "byte_length": 28,
+      "sha256": "e48eed6af2d8553ba45a3902e276ecdf3128c4508096cfc4bd250431d4c7d81b",
+      "expected_status": "OK",
+      "expected_envelope": {
+        "protocol_major": 1,
+        "protocol_minor": 0,
+        "stream_id": 0,
+        "seq_no": 1,
+        "payload_case": "ping",
+        "payload_field": 12,
+        "nonce": 81985529216486895,
+        "sent_at_utc_ms": 1735550000000
+      }
+    },
+    {
+      "id": "valid_hello",
+      "file": "frames/valid_hello.bin",
+      "byte_length": 45,
+      "sha256": "b56d315a22dbd370002ad02d74e6f05f0255e94bc2b0cdc0e60158d7a89ba47b",
+      "expected_status": "OK",
+      "expected_envelope": {
+        "protocol_major": 1,
+        "protocol_minor": 0,
+        "stream_id": 0,
+        "seq_no": 1,
+        "payload_case": "hello",
+        "payload_field": 10,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      }
+    },
+    {
+      "id": "split_header_1",
+      "source_file": "frames/valid_ping.bin",
+      "sha256": "e48eed6af2d8553ba45a3902e276ecdf3128c4508096cfc4bd250431d4c7d81b",
+      "split_points": [
+        1
+      ],
+      "intermediate_error_before_header": "INCOMPLETE_HEADER",
+      "expected_status": "OK",
+      "expected_payload_case": "ping"
+    },
+    {
+      "id": "split_header_2",
+      "source_file": "frames/valid_ping.bin",
+      "sha256": "e48eed6af2d8553ba45a3902e276ecdf3128c4508096cfc4bd250431d4c7d81b",
+      "split_points": [
+        2
+      ],
+      "intermediate_error_before_header": "INCOMPLETE_HEADER",
+      "expected_status": "OK",
+      "expected_payload_case": "ping"
+    },
+    {
+      "id": "split_header_3",
+      "source_file": "frames/valid_ping.bin",
+      "sha256": "e48eed6af2d8553ba45a3902e276ecdf3128c4508096cfc4bd250431d4c7d81b",
+      "split_points": [
+        3
+      ],
+      "intermediate_error_before_header": "INCOMPLETE_HEADER",
+      "expected_status": "OK",
+      "expected_payload_case": "ping"
+    },
+    {
+      "id": "split_header_4",
+      "source_file": "frames/valid_ping.bin",
+      "sha256": "e48eed6af2d8553ba45a3902e276ecdf3128c4508096cfc4bd250431d4c7d81b",
+      "split_points": [
+        4
+      ],
+      "intermediate_error_before_header": "INCOMPLETE_HEADER",
+      "expected_status": "OK",
+      "expected_payload_case": "ping"
+    },
+    {
+      "id": "split_header_every_byte_and_payload",
+      "source_file": "frames/valid_hello.bin",
+      "sha256": "b56d315a22dbd370002ad02d74e6f05f0255e94bc2b0cdc0e60158d7a89ba47b",
+      "chunk_feed_size": 1,
+      "expected_status": "OK",
+      "expected_payload_case": "hello"
+    },
+    {
+      "id": "coalesced_multi_frame",
+      "file": "frames/coalesced_3frames.bin",
+      "byte_length": 80,
+      "sha256": "a06714ff37092c5db3a12ea6c52b4a8579a2f5665da440c9038885806d1102ca",
+      "expected_status": "OK",
+      "expected_frame_count": 3,
+      "expected_payload_cases": [
+        "ping",
+        "pong",
+        "goodbye"
+      ],
+      "expected_seq_nos": [
+        1,
+        2,
+        3
+      ],
+      "expected_trailing_bytes": 0
+    },
+    {
+      "id": "truncated_header_eof",
+      "file": "frames/truncated_header_3b.bin",
+      "byte_length": 3,
+      "sha256": "fb50dc0717ff266cf9baf82b1ce7a1c2ef6d9247859680b11a19fb7077f5f222",
+      "expected_status": "ERROR",
+      "expected_error": "INCOMPLETE_HEADER"
+    },
+    {
+      "id": "truncated_payload_eof",
+      "file": "frames/truncated_payload.bin",
+      "byte_length": 23,
+      "sha256": "c67664c6da9733dc18c50016ba4b800eb6beaa755a01f72759b70fc6ebf5e5b0",
+      "expected_status": "ERROR",
+      "expected_error": "INCOMPLETE_PAYLOAD"
+    },
+    {
+      "id": "empty_payload",
+      "file": "frames/empty_payload.bin",
+      "byte_length": 5,
+      "sha256": "957b88b12730e646e0f33d3618b77dfa579e8231e3c59c7104be7165611c8027",
+      "expected_status": "ERROR",
+      "expected_error": "EMPTY_PAYLOAD",
+      "reject_before_alloc": true
+    },
+    {
+      "id": "invalid_frame_type_0x00",
+      "file": "frames/invalid_frame_type_0x00.bin",
+      "byte_length": 5,
+      "sha256": "89e7e71bcf902b988b5d385a0f68cc2c4cba2df873d0c502376c0051120610f6",
+      "expected_status": "ERROR",
+      "expected_error": "INVALID_FRAME_TYPE",
+      "reject_before_alloc": true
+    },
+    {
+      "id": "invalid_frame_type_0x02",
+      "file": "frames/invalid_frame_type_0x02.bin",
+      "byte_length": 5,
+      "sha256": "1e765772bf72deb8815416bd5445dd7550cd867aa25ac63f6fd9afd32f921cc8",
+      "expected_status": "ERROR",
+      "expected_error": "INVALID_FRAME_TYPE",
+      "reject_before_alloc": true
+    },
+    {
+      "id": "invalid_frame_type_0xff",
+      "file": "frames/invalid_frame_type_0xff.bin",
+      "byte_length": 5,
+      "sha256": "047eb06235e9931c1276609c9a18325341ba039698a9cf5f269a49f637290d4c",
+      "expected_status": "ERROR",
+      "expected_error": "INVALID_FRAME_TYPE",
+      "reject_before_alloc": true
+    },
+    {
+      "id": "oversized_max_plus_1",
+      "file": "frames/oversized_max_plus_1.bin",
+      "byte_length": 5,
+      "sha256": "128c502dbbee7dc22461ce2a60e077404e276b9687d5df717a8237f62c055730",
+      "declared_length": 4194305,
+      "expected_status": "ERROR",
+      "expected_error": "OVERSIZED_PAYLOAD",
+      "reject_before_alloc": true
+    },
+    {
+      "id": "oversized_i32_sign_bit",
+      "file": "frames/oversized_i32_sign_bit.bin",
+      "byte_length": 5,
+      "sha256": "cb766897a4c440b686631f0d39b2606632bff84d0a528477bc711a7653b0b289",
+      "declared_length": 2147483648,
+      "expected_status": "ERROR",
+      "expected_error": "OVERSIZED_PAYLOAD",
+      "reject_before_alloc": true
+    },
+    {
+      "id": "oversized_u32_max",
+      "file": "frames/oversized_u32_max.bin",
+      "byte_length": 5,
+      "sha256": "8335a113cbca7db3861f7212e72fe8a3b0867b46aa079d8b7aca13624b851748",
+      "declared_length": 4294967295,
+      "expected_status": "ERROR",
+      "expected_error": "OVERSIZED_PAYLOAD",
+      "reject_before_alloc": true
+    },
+    {
+      "id": "exact_max_frame_header_metadata",
+      "header_hex": "0100400000",
+      "declared_length": 4194304,
+      "expected_header_accepted": true,
+      "note": "Metadata-only check avoids storing a 4 MiB file in repo."
+    },
+    {
+      "id": "invalid_protobuf_varint",
+      "file": "frames/invalid_protobuf_varint.bin",
+      "byte_length": 7,
+      "sha256": "867c499133336a04cf07e05289851ab4fba792b9b0bfdb97c6be08c46038836c",
+      "expected_status": "ERROR",
+      "expected_error": "INVALID_PROTOBUF"
+    },
+    {
+      "id": "invalid_protobuf_wire_type",
+      "file": "frames/invalid_protobuf_wire_type.bin",
+      "byte_length": 6,
+      "sha256": "19da5d20df459adff1edccd4732e6613a1d27f9aefbc6b65715d651515c496fe",
+      "expected_status": "ERROR",
+      "expected_error": "INVALID_PROTOBUF"
+    },
+    {
+      "id": "zero_file_offer",
+      "file": "frames/zero_file_offer.bin",
+      "byte_length": 121,
+      "sha256": "56ae2fe0e4322f4c311a541fe75bff72a88356a617d4ec19239cf4e10e079a31",
+      "expected_status": "OK",
+      "expected_envelope": {
+        "stream_id": 1,
+        "seq_no": 1,
+        "payload_case": "offer",
+        "payload_field": 30,
+        "transfer_id": "tx-zero-0001",
+        "total_bytes": 0,
+        "chunk_bytes": 2097152,
+        "total_chunks": 0,
+        "manifest_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "expected_file_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "id": "zero_file_finish",
+      "file": "frames/zero_file_finish.bin",
+      "byte_length": 62,
+      "sha256": "afe463402ca15b00c472dc450d8ea98ec6f989ce51057ca87d92a1492461b630",
+      "expected_status": "OK",
+      "expected_envelope": {
+        "stream_id": 1,
+        "seq_no": 2,
+        "payload_case": "finish",
+        "payload_field": 34,
+        "transfer_id": "tx-zero-0001",
+        "total_bytes": 0,
+        "total_chunks": 0,
+        "final_file_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "id": "offer_7gb_varint64",
+      "file": "frames/offer_7gb_varint64.bin",
+      "byte_length": 103,
+      "sha256": "74b5e0b4ba14ac4bfa09aa41c4404938a2ad49bba7a681988502ee9c07b10396",
+      "expected_status": "OK",
+      "expected_envelope": {
+        "stream_id": 2,
+        "seq_no": 1,
+        "payload_case": "offer",
+        "payload_field": 30,
+        "transfer_id": "tx-7gb-0001",
+        "total_bytes": 7000000000,
+        "chunk_bytes": 2097152,
+        "total_chunks": 3338,
+        "manifest_sha256": "d4db915d603bd2c376999bd78a8340bfb92f8a8c087277a4579595208587e938"
+      }
+    },
+    {
+      "id": "invalid_finish_digest_31b",
+      "file": "frames/invalid_finish_digest_31b.bin",
+      "byte_length": 67,
+      "sha256": "4beb7bced5762748c3e22a5b945deb747e2b9bcac259437b89d139eac2054635",
+      "expected_status": "ERROR",
+      "expected_error": "INVALID_PROTOBUF",
+      "reason": "final_file_sha256 length 31 != 32"
+    }
+  ],
+  "boundary_sizes": [
+    {
+      "total_bytes": 0,
+      "chunk_bytes": 2097152,
+      "total_chunks": 0,
+      "final_chunk_offset": null,
+      "final_chunk_length": 0,
+      "digest_index_bytes": 0,
+      "overflows_signed_int32": false,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": 0,
+      "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "phantom_chunk_forbidden": true
+    },
+    {
+      "total_bytes": 1,
+      "chunk_bytes": 2097152,
+      "total_chunks": 1,
+      "final_chunk_offset": 0,
+      "final_chunk_length": 1,
+      "digest_index_bytes": 32,
+      "overflows_signed_int32": false,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": 1
+    },
+    {
+      "total_bytes": 2097151,
+      "chunk_bytes": 2097152,
+      "total_chunks": 1,
+      "final_chunk_offset": 0,
+      "final_chunk_length": 2097151,
+      "digest_index_bytes": 32,
+      "overflows_signed_int32": false,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": 2097151
+    },
+    {
+      "total_bytes": 2097152,
+      "chunk_bytes": 2097152,
+      "total_chunks": 1,
+      "final_chunk_offset": 0,
+      "final_chunk_length": 2097152,
+      "digest_index_bytes": 32,
+      "overflows_signed_int32": false,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": 2097152
+    },
+    {
+      "total_bytes": 2097153,
+      "chunk_bytes": 2097152,
+      "total_chunks": 2,
+      "final_chunk_offset": 2097152,
+      "final_chunk_length": 1,
+      "digest_index_bytes": 64,
+      "overflows_signed_int32": false,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": 2097153
+    },
+    {
+      "total_bytes": 2147483647,
+      "chunk_bytes": 2097152,
+      "total_chunks": 1024,
+      "final_chunk_offset": 2145386496,
+      "final_chunk_length": 2097151,
+      "digest_index_bytes": 32768,
+      "overflows_signed_int32": false,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": 2147483647
+    },
+    {
+      "total_bytes": 2147483648,
+      "chunk_bytes": 2097152,
+      "total_chunks": 1024,
+      "final_chunk_offset": 2145386496,
+      "final_chunk_length": 2097152,
+      "digest_index_bytes": 32768,
+      "overflows_signed_int32": true,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": -2147483648
+    },
+    {
+      "total_bytes": 2147483649,
+      "chunk_bytes": 2097152,
+      "total_chunks": 1025,
+      "final_chunk_offset": 2147483648,
+      "final_chunk_length": 1,
+      "digest_index_bytes": 32800,
+      "overflows_signed_int32": true,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": -2147483647
+    },
+    {
+      "total_bytes": 4294967295,
+      "chunk_bytes": 2097152,
+      "total_chunks": 2048,
+      "final_chunk_offset": 4292870144,
+      "final_chunk_length": 2097151,
+      "digest_index_bytes": 65536,
+      "overflows_signed_int32": true,
+      "overflows_unsigned_int32": false,
+      "signed_int32_wrap_value": -1
+    },
+    {
+      "total_bytes": 4294967296,
+      "chunk_bytes": 2097152,
+      "total_chunks": 2048,
+      "final_chunk_offset": 4292870144,
+      "final_chunk_length": 2097152,
+      "digest_index_bytes": 65536,
+      "overflows_signed_int32": true,
+      "overflows_unsigned_int32": true,
+      "signed_int32_wrap_value": 0
+    },
+    {
+      "total_bytes": 4294967297,
+      "chunk_bytes": 2097152,
+      "total_chunks": 2049,
+      "final_chunk_offset": 4294967296,
+      "final_chunk_length": 1,
+      "digest_index_bytes": 65568,
+      "overflows_signed_int32": true,
+      "overflows_unsigned_int32": true,
+      "signed_int32_wrap_value": 1
+    },
+    {
+      "total_bytes": 7000000000,
+      "chunk_bytes": 2097152,
+      "total_chunks": 3338,
+      "final_chunk_offset": 6998196224,
+      "final_chunk_length": 1803776,
+      "digest_index_bytes": 106816,
+      "overflows_signed_int32": true,
+      "overflows_unsigned_int32": true,
+      "signed_int32_wrap_value": -1589934592
+    },
+    {
+      "total_bytes": 7516192768,
+      "chunk_bytes": 2097152,
+      "total_chunks": 3584,
+      "final_chunk_offset": 7514095616,
+      "final_chunk_length": 2097152,
+      "digest_index_bytes": 114688,
+      "overflows_signed_int32": true,
+      "overflows_unsigned_int32": true,
+      "signed_int32_wrap_value": -1073741824
+    }
+  ],
+  "negotiation_vectors": [
+    {
+      "id": "exact_match",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2,
+          3
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2,
+          3
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "AgreedSession",
+        "agreed_major": 1,
+        "agreed_minor": 0,
+        "agreed_capabilities": [
+          1,
+          2,
+          3
+        ],
+        "agreed_chunk_bytes": 2097152,
+        "agreed_window_bytes": 16777216
+      }
+    },
+    {
+      "id": "major_mismatch_peer_newer",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "peer": {
+        "major": 2,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "Incompatible",
+        "reason": "INCOMPATIBLE_MAJOR_MISMATCH"
+      }
+    },
+    {
+      "id": "major_mismatch_local_newer",
+      "local": {
+        "major": 2,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "peer": {
+        "major": 1,
+        "minor": 9,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "Incompatible",
+        "reason": "INCOMPATIBLE_MAJOR_MISMATCH"
+      }
+    },
+    {
+      "id": "older_minor_peer",
+      "local": {
+        "major": 1,
+        "minor": 2,
+        "capabilities": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "AgreedSession",
+        "agreed_major": 1,
+        "agreed_minor": 0,
+        "agreed_capabilities": [
+          1,
+          2
+        ],
+        "agreed_chunk_bytes": 2097152,
+        "agreed_window_bytes": 16777216
+      }
+    },
+    {
+      "id": "future_minor_peer_clamped",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2,
+          4
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "peer": {
+        "major": 1,
+        "minor": 5,
+        "capabilities": [
+          1,
+          2,
+          4,
+          6,
+          7
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "AgreedSession",
+        "agreed_major": 1,
+        "agreed_minor": 0,
+        "agreed_capabilities": [
+          1,
+          2,
+          4
+        ],
+        "agreed_chunk_bytes": 2097152,
+        "agreed_window_bytes": 16777216
+      }
+    },
+    {
+      "id": "missing_required_file_transfer_cap",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          2,
+          3
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "Incompatible",
+        "reason": "INCOMPATIBLE_MISSING_REQUIRED_CAPABILITY"
+      }
+    },
+    {
+      "id": "reduced_limits_intersect",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 1048576,
+        "max_window_bytes": 4194304
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1,
+          2
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "AgreedSession",
+        "agreed_major": 1,
+        "agreed_minor": 0,
+        "agreed_capabilities": [
+          1,
+          2
+        ],
+        "agreed_chunk_bytes": 1048576,
+        "agreed_window_bytes": 4194304
+      }
+    },
+    {
+      "id": "zero_chunk_limit_rejected",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 0,
+        "max_window_bytes": 4194304
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "Incompatible",
+        "reason": "INCOMPATIBLE_INVALID_LIMITS"
+      }
+    },
+    {
+      "id": "oversized_chunk_both_sides_rejected",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 2097153,
+        "max_window_bytes": 16777216
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 4194304,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "Incompatible",
+        "reason": "INCOMPATIBLE_INVALID_LIMITS"
+      }
+    },
+    {
+      "id": "window_smaller_than_chunk_rejected",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 1048576
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777216
+      },
+      "expected": {
+        "result": "Incompatible",
+        "reason": "INCOMPATIBLE_INVALID_LIMITS"
+      }
+    },
+    {
+      "id": "oversized_window_both_sides_rejected",
+      "local": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 16777217
+      },
+      "peer": {
+        "major": 1,
+        "minor": 0,
+        "capabilities": [
+          1
+        ],
+        "max_chunk_bytes": 2097152,
+        "max_window_bytes": 33554432
+      },
+      "expected": {
+        "result": "Incompatible",
+        "reason": "INCOMPATIBLE_INVALID_LIMITS"
+      }
+    }
+  ],
+  "conflict_and_window_vectors": [
+    {
+      "id": "offset_mismatch",
+      "offer": {
+        "total_bytes": 4194304,
+        "chunk_bytes": 2097152,
+        "total_chunks": 2
+      },
+      "chunk": {
+        "chunk_index": 1,
+        "offset_bytes": 2097151,
+        "length": 2097152
+      },
+      "expected_error": "ERROR_INVALID_OFFSET"
+    },
+    {
+      "id": "chunk_index_out_of_range",
+      "offer": {
+        "total_bytes": 4194304,
+        "chunk_bytes": 2097152,
+        "total_chunks": 2
+      },
+      "chunk": {
+        "chunk_index": 2,
+        "offset_bytes": 4194304,
+        "length": 1
+      },
+      "expected_error": "ERROR_INVALID_OFFSET"
+    },
+    {
+      "id": "phantom_chunk_on_zero_byte_file",
+      "offer": {
+        "total_bytes": 0,
+        "chunk_bytes": 2097152,
+        "total_chunks": 0
+      },
+      "chunk": {
+        "chunk_index": 0,
+        "offset_bytes": 0,
+        "length": 1
+      },
+      "expected_error": "ERROR_INVALID_OFFSET"
+    },
+    {
+      "id": "chunk_length_mismatch",
+      "offer": {
+        "total_bytes": 2097153,
+        "chunk_bytes": 2097152,
+        "total_chunks": 2
+      },
+      "chunk": {
+        "chunk_index": 1,
+        "offset_bytes": 2097152,
+        "length": 2
+      },
+      "expected_error": "ERROR_SIZE_CONFLICT"
+    },
+    {
+      "id": "zero_length_chunk_rejected",
+      "offer": {
+        "total_bytes": 100,
+        "chunk_bytes": 2097152,
+        "total_chunks": 1
+      },
+      "chunk": {
+        "chunk_index": 0,
+        "offset_bytes": 0,
+        "length": 0
+      },
+      "expected_error": "ERROR_SIZE_CONFLICT"
+    },
+    {
+      "id": "finish_size_conflict",
+      "offer": {
+        "total_bytes": 2097153,
+        "total_chunks": 2,
+        "expected_file_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "finish": {
+        "total_bytes": 2097152,
+        "total_chunks": 2,
+        "final_file_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "staged_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "expected_error": "ERROR_SIZE_CONFLICT"
+    },
+    {
+      "id": "finish_chunk_count_conflict",
+      "offer": {
+        "total_bytes": 2097153,
+        "total_chunks": 2,
+        "expected_file_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "finish": {
+        "total_bytes": 2097153,
+        "total_chunks": 1,
+        "final_file_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "staged_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "expected_error": "ERROR_SIZE_CONFLICT"
+    },
+    {
+      "id": "finish_digest_conflict_vs_offer",
+      "offer": {
+        "total_bytes": 2097153,
+        "total_chunks": 2,
+        "expected_file_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "finish": {
+        "total_bytes": 2097153,
+        "total_chunks": 2,
+        "final_file_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "staged_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "expected_error": "ERROR_DIGEST_MISMATCH"
+    },
+    {
+      "id": "finish_digest_conflict_vs_staged",
+      "offer": {
+        "total_bytes": 2097153,
+        "total_chunks": 2,
+        "expected_file_sha256": null
+      },
+      "finish": {
+        "total_bytes": 2097153,
+        "total_chunks": 2,
+        "final_file_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "staged_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "expected_error": "ERROR_DIGEST_MISMATCH"
+    },
+    {
+      "id": "short_final_window",
+      "offer": {
+        "total_bytes": 5000000,
+        "chunk_bytes": 2097152,
+        "total_chunks": 3
+      },
+      "window_chunks": 8,
+      "trailing_chunks_in_final_window": 3,
+      "final_chunk_length": 805696,
+      "must_finalize_without_full_window": true
+    },
+    {
+      "id": "empty_final_window_exact_multiple",
+      "offer": {
+        "total_bytes": 16777216,
+        "chunk_bytes": 2097152,
+        "total_chunks": 8
+      },
+      "window_chunks": 8,
+      "trailing_chunks_in_final_window": 0,
+      "final_chunk_length": 2097152,
+      "must_finalize_without_full_window": true
+    },
+    {
+      "id": "zero_byte_empty_window",
+      "offer": {
+        "total_bytes": 0,
+        "chunk_bytes": 2097152,
+        "total_chunks": 0
+      },
+      "window_chunks": 8,
+      "trailing_chunks_in_final_window": 0,
+      "final_chunk_length": 0,
+      "must_finalize_without_full_window": true
+    }
+  ],
+  "g0_parity_vectors": {
+    "framing": {
+      "header_bytes": 5,
+      "max_frame_payload_bytes": 4194304,
+      "tags": {
+        "HELLO": 1,
+        "FIXTURE_CHUNK": 2,
+        "FIXTURE_DONE": 3,
+        "VERIFY_OK": 4,
+        "ERROR": 5,
+        "STOP": 6
+      },
+      "client_hello_fixture": {
+        "file": "frames/g0_hello_client.bin",
+        "byte_length": 14,
+        "sha256": "f3216b7a5349e4c2e1ab4a5eb958723dcf77862e6fc4295c3765b997f6d3c862"
+      },
+      "server_hello_fixture": {
+        "file": "frames/g0_hello_server.bin",
+        "byte_length": 14,
+        "sha256": "ab5b1c36583399eeb8e2c8df7478c7adfdff58d3166fb161071218985d81f471"
+      },
+      "production_envelope_tag": 1
+    },
+    "splitmix64": {
+      "golden_gamma_hex": "0x9E3779B97F4A7C15",
+      "golden_gamma_signed64": -7046029254386353131,
+      "mix1_hex": "0xBF58476D1CE4E5B9",
+      "mix1_signed64": -4658895280553007687,
+      "mix2_hex": "0x94D049BB133111EB",
+      "mix2_signed64": -7723592293110705685,
+      "seeds": {
+        "storage": {
+          "seed_hex": "0x517EB21D6E000001",
+          "first_64_bytes_hex": "9118812b8df6525970016e0955e29a056848dc9fa95e74c2a6b62174564953b0d0eaa44354f15f506c06f5a3e7006b914bb00f6e1bf36bbf88df2e61bf12a323",
+          "first_64_bytes_sha256": "55a884cf629493bc1521c9b54d717a86b650336bf884084c597069df99b6c5bb",
+          "slice_offset3_len17_hex": "2b8df6525970016e0955e29a056848dc9f",
+          "one_mib_sha256": "78cbd2c94a7aa2fd77c24d6d8b34f2d720b025bc1641eb07821db3c224f30ec5"
+        },
+        "c2s": {
+          "seed_hex": "0x1111222233334444",
+          "first_64_bytes_hex": "b469dfad4cafccf139187b076b9fcca49bc5bf21311ba6a0845e6c4d8add46cc25a3217faf96d38b4b9d17007956d294ad474976adf69b4dd7e60396c5b5df30",
+          "first_64_bytes_sha256": "cd835df52bb924cdc4d1b86af55cafa06052737a582e1ddcb641c99ce8be2371",
+          "slice_offset3_len17_hex": "ad4cafccf139187b076b9fcca49bc5bf21",
+          "one_mib_sha256": "10e884838851a17020b4e0af42c029c5c9b8ebd69c8dca7ee9a9a5b010a3ec91"
+        },
+        "s2c": {
+          "seed_hex": "0x5555666677778888",
+          "first_64_bytes_hex": "0fd68a4c654e6a060d475d98e834ad8b20a8648865151ece90bdf86bf260549f245a5ca60e7c565a678d6b62a21acb5979349ae0d8be2f08c1ff5dbc4e459e61",
+          "first_64_bytes_sha256": "0440c04a7d9e2e496200ae37756154c3a0fb0cc8b8e120e28eb7285e7906b9a9",
+          "slice_offset3_len17_hex": "4c654e6a060d475d98e834ad8b20a86488",
+          "one_mib_sha256": "0c815262988a685750dd292e63790525639b36eb149be814853920fe883629fd"
+        }
+      }
+    }
+  },
+  "policy_boundary_vectors": {
+    "receipt_retention_count": 500,
+    "eviction_probe_transfer_count": 501,
+    "evicted_first_id_outcome": "REVIEW_RECEIPT_EVICTED",
+    "max_reconnect_attempts": 4,
+    "text_handoff": {
+      "max_utf8_bytes": 32768,
+      "accept_exact_limit_bytes": 32768,
+      "reject_over_limit_bytes": 32769,
+      "reject_error_code": "ERROR_QUOTA_EXCEEDED",
+      "offer_ttl_seconds": 60
+    }
+  }
+}

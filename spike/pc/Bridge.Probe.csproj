@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <AssemblyName>Bridge.Probe</AssemblyName>
+    <RootNamespace>SilentBridge.Probe</RootNamespace>
+    <Description>Disposable Gate G0 Windows storage and TLS interoperability probe for SilentBridge.</Description>
+  </PropertyGroup>
+</Project>

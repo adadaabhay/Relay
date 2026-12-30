@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Primary target: modern cross-platform .NET 10 (W).
+         Compatibility design notes for legacy Windows 10 1607 / net48 evaluation:
+         - Zero external NuGet packages required; wire codec is self-contained proto3.
+         - Uses standard System.Security.Cryptography and System.Text.Json APIs.
+         - If a net48 target is ever added, guard ReadOnlySpan/RandomAccess/SslProtocols.Tls13
+           behind #if NET8_0_OR_GREATER and supply File.Move(src, dst) atomic fallback. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>SilentBridge.Core</RootNamespace>
+    <AssemblyName>SilentBridge.Core</AssemblyName>
+  </PropertyGroup>
+
+  <!--
+    When protoc / NuGet restore are available, official Google.Protobuf + Grpc.Tools
+    bindings can be added here alongside Protocol/ProtoCodec.cs:
+
+    <ItemGroup>
+      <PackageReference Include="Google.Protobuf" Version="3.*" />
+      <PackageReference Include="Grpc.Tools" Version="2.*" PrivateAssets="All" />
+      <Protobuf Include="..\..\proto\bridge.proto" GrpcServices="None" />
+    </ItemGroup>
+
+    Keep SilentBridge.Core.Protocol.FrameCodec, Negotiation, and ChunkMath unchanged;
+    simply swap Envelope serialization to the generated SilentBridge.Proto.V1.Envelope.
+  -->
+
+</Project>
