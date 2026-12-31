@@ -1,4 +1,5 @@
-using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Threading.Channels;
 using SilentBridge.Core.Protocol;
 
 namespace SilentBridge.Core.Transfer;
@@ -13,30 +14,20 @@ public sealed record SenderSendResult(
     string Detail = ""
 );
 
-/// <summary>
-/// Outbound chunked sender enforcing:
-/// - Storing outbound <c>transfer_id</c> in <see cref="Journal"/> BEFORE sending the first <see cref="Offer"/>.
-/// - Bounded uncommitted window (<see cref="BridgeConstants.MaxWindowChunks"/> / <see cref="BridgeConstants.MaxWindowBytes"/>).
-/// - Zero phantom chunks for 0-byte files.
-/// - Clean finalization for short and empty final windows without waiting for un-triggered acks.
-/// - Interleaved priority control frames (<see cref="Cancel"/>, <see cref="Ping"/>, <see cref="Pong"/>) so Cancel stays responsive.
-/// - Sender recovery via <see cref="StatusQuery"/> (NEVER blind resend).
-/// Authority: plan.md §4.1–§4.4, HANDOFF.md G2 2.3–2.4, research/constraint-review.md F07, F10, F11, F13.
-/// </summary>
+/// <summary>One active transfer per sender. Only a matching receiver receipt confirms completion.</summary>
 public sealed class Sender
 {
-    private readonly ConcurrentQueue<Envelope> _priorityControlQueue = new();
+    private readonly Channel<(ulong StreamId, EnvelopePayload Payload)> _controls =
+        Channel.CreateUnbounded<(ulong, EnvelopePayload)>();
     private ulong _seqNo;
 
     public void EnqueueControlFrame(EnvelopePayload controlPayload, ulong streamId = 0)
     {
         ArgumentNullException.ThrowIfNull(controlPayload);
-        _priorityControlQueue.Enqueue(new Envelope(
-            BridgeConstants.ProtocolMajor,
-            BridgeConstants.ProtocolMinor,
-            streamId,
-            NextSeq(),
-            controlPayload));
+        if (!_controls.Writer.TryWrite((streamId, controlPayload)))
+        {
+            throw new InvalidOperationException("Cannot enqueue transfer control frame.");
+        }
     }
 
     public Envelope BuildOfferEnvelope(SourceManifest manifest, string transferId, ulong streamId)
@@ -74,118 +65,177 @@ public sealed class Sender
         uint agreedWindowChunks,
         uint agreedWindowBytes,
         Func<Envelope, CancellationToken, Task> sendFrameAsync,
-        Func<string, ulong, Task>? recordOutboundBeforeOfferAsync = null,
-        CancellationToken cancellationToken = default)
+        Func<CancellationToken, Task<Envelope?>> receiveFrameAsync,
+        Func<string, ulong, Task> recordOutboundBeforeOfferAsync,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(sendFrameAsync);
-
-        if (startOffsetBytes > 0 && manifest.SourceMode == SourceMode.SourceRestartOnly)
-        {
-            return new SenderSendResult(false, false, 0, 0, 0, ErrorCode.ErrorInvalidOffset, "Restart-only source cannot resume from non-zero offset.");
-        }
-
-        if (startOffsetBytes > manifest.TotalBytes)
-        {
-            return new SenderSendResult(false, false, 0, 0, 0, ErrorCode.ErrorInvalidOffset, "Start offset exceeds total file size.");
-        }
-
-        // Commit order step 1: persist outbound transfer_id BEFORE first Offer.
-        if (recordOutboundBeforeOfferAsync is not null)
-        {
-            await recordOutboundBeforeOfferAsync(transferId, manifest.TotalBytes).ConfigureAwait(false);
-        }
-
-        int controlSent = 0;
-        if (startOffsetBytes == 0)
-        {
-            await sendFrameAsync(BuildOfferEnvelope(manifest, transferId, streamId), cancellationToken).ConfigureAwait(false);
-        }
-
-        uint maxChunks = Math.Min(agreedWindowChunks, BridgeConstants.MaxWindowChunks);
-        uint maxBytes = Math.Min(agreedWindowBytes, BridgeConstants.MaxWindowBytes);
-        if (maxChunks == 0) maxChunks = BridgeConstants.MaxWindowChunks;
-        if (maxBytes < manifest.ChunkBytes) maxBytes = BridgeConstants.MaxWindowBytes;
+        ArgumentNullException.ThrowIfNull(receiveFrameAsync);
+        ArgumentNullException.ThrowIfNull(recordOutboundBeforeOfferAsync);
 
         ulong bytesSent = 0;
         ulong chunksSent = 0;
-        uint inFlightChunks = 0;
-        uint inFlightBytes = 0;
+        int controlSent = 0;
+        SenderSendResult Failed(ErrorCode code, string detail) =>
+            new(false, false, bytesSent, chunksSent, controlSent, code, detail);
 
-        ulong startChunk = manifest.TotalBytes == 0 || startOffsetBytes == 0
-            ? 0
-            : startOffsetBytes / manifest.ChunkBytes;
+        if (agreedWindowChunks is 0 or > BridgeConstants.MaxWindowChunks ||
+            agreedWindowBytes < manifest.ChunkBytes || agreedWindowBytes > BridgeConstants.MaxWindowBytes)
+            return Failed(ErrorCode.ErrorInvalidLimits, "The negotiated window must accommodate one chunk and respect both caps.");
 
-        // Zero-byte files send ZERO ChunkData frames and proceed directly to Finish.
-        for (ulong idx = startChunk; idx < manifest.TotalChunks; idx++)
+        if (ChunkMath.ResumeChunkIndex(manifest.TotalBytes, manifest.ChunkBytes, startOffsetBytes) is not ulong nextChunk ||
+            (startOffsetBytes > 0 && manifest.SourceMode != SourceMode.SourceResumable))
+            return Failed(ErrorCode.ErrorInvalidOffset, $"Cannot resume at offset {startOffsetBytes}.");
+
+        if (manifest.ExpectedFileSha256.Length != BridgeConstants.DigestBytes ||
+            manifest.TotalChunks != ChunkMath.ComputeChunkPlan(manifest.TotalBytes, manifest.ChunkBytes).TotalChunks)
+            return Failed(ErrorCode.ErrorSizeConflict, "Invalid source manifest digest length or chunk count.");
+
+        byte[] expectedHash = manifest.ExpectedFileSha256.ToArray();
+        SenderSendResult Confirm(Receipt receipt)
         {
-            var (canceled, drained) = await DrainControlQueueAsync(sendFrameAsync, cancellationToken).ConfigureAwait(false);
-            controlSent += drained;
-            if (canceled)
-            {
-                return new SenderSendResult(false, true, bytesSent, chunksSent, controlSent, Detail: "Canceled before next chunk.");
-            }
-
-            var (offset, expectedLen) = ChunkMath.GetChunkSlice(manifest.TotalBytes, manifest.ChunkBytes, idx);
-            if (inFlightChunks >= maxChunks || (ulong)inFlightBytes + expectedLen > maxBytes)
-            {
-                // Window boundary reached; reset logical window tracking for synchronous harness.
-                inFlightChunks = 0;
-                inFlightBytes = 0;
-            }
-
-            var (data, sha) = Source.ReadChunk(source, manifest, idx);
-            var chunkEnv = new Envelope(
-                BridgeConstants.ProtocolMajor,
-                BridgeConstants.ProtocolMinor,
-                streamId,
-                NextSeq(),
-                new ChunkData(transferId, idx, offset, data, sha));
-
-            await sendFrameAsync(chunkEnv, cancellationToken).ConfigureAwait(false);
-            bytesSent += (ulong)data.Length;
-            chunksSent++;
-            inFlightChunks++;
-            inFlightBytes += (uint)data.Length;
+            if (receipt.TransferId != transferId)
+                return Failed(ErrorCode.ErrorInvalidFrame, "Receipt transfer ID mismatch.");
+            if (receipt.TotalBytes != manifest.TotalBytes)
+                return Failed(ErrorCode.ErrorSizeConflict, "Receipt size mismatch.");
+            if (!CryptographicOperations.FixedTimeEquals(receipt.FinalFileSha256, expectedHash))
+                return Failed(ErrorCode.ErrorDigestMismatch, "Receipt digest mismatch.");
+            return new SenderSendResult(true, false, bytesSent, chunksSent, controlSent);
         }
 
-        // Check control queue one final time before Finish (keeps Cancel responsive even on final/empty windows).
-        var (canceledBeforeFinish, drainedFinal) = await DrainControlQueueAsync(sendFrameAsync, cancellationToken).ConfigureAwait(false);
-        controlSent += drainedFinal;
-        if (canceledBeforeFinish)
+        // A nonzero starting offset comes from a previously reconciled StatusReply.
+        bool accepted = startOffsetBytes != 0;
+        bool finishSent = false;
+        ulong sentThrough = startOffsetBytes;
+        ulong durable = startOffsetBytes;
+        ulong durableChunks = nextChunk;
+        if (!accepted)
+            await recordOutboundBeforeOfferAsync(transferId, manifest.TotalBytes).ConfigureAwait(false);
+
+        var stall = TimeSpan.FromSeconds(BridgeConstants.StalledStreamTimeoutSeconds);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var ct = deadline.Token;
+        deadline.CancelAfter(stall);
+        Task<Envelope?>? pendingRead = null;
+        Task<bool>? controlReady = null;
+
+        Task SendAsync(ulong id, EnvelopePayload payload) =>
+            sendFrameAsync(new Envelope(BridgeConstants.ProtocolMajor, BridgeConstants.ProtocolMinor, id, NextSeq(), payload), ct);
+
+        try
         {
-            return new SenderSendResult(false, true, bytesSent, chunksSent, controlSent, Detail: "Canceled before Finish.");
-        }
+            if (!accepted)
+                await sendFrameAsync(BuildOfferEnvelope(manifest, transferId, streamId), ct).ConfigureAwait(false);
 
-        // Always emit Finish immediately for short, exact-multiple (empty final window), and 0-byte files.
-        var finishEnv = new Envelope(
-            BridgeConstants.ProtocolMajor,
-            BridgeConstants.ProtocolMinor,
-            streamId,
-            NextSeq(),
-            new Finish(transferId, manifest.TotalBytes, manifest.ExpectedFileSha256, manifest.TotalChunks));
-
-        await sendFrameAsync(finishEnv, cancellationToken).ConfigureAwait(false);
-        return new SenderSendResult(true, false, bytesSent, chunksSent, controlSent);
-    }
-
-    private async Task<(bool CancelSent, int Count)> DrainControlQueueAsync(
-        Func<Envelope, CancellationToken, Task> sendFrameAsync,
-        CancellationToken ct)
-    {
-        bool cancelSent = false;
-        int count = 0;
-        while (_priorityControlQueue.TryDequeue(out var ctrl))
-        {
-            await sendFrameAsync(ctrl, ct).ConfigureAwait(false);
-            count++;
-            if (ctrl.Payload is Cancel)
+            while (true)
             {
-                cancelSent = true;
+                ct.ThrowIfCancellationRequested();
+                while (_controls.Reader.TryRead(out var control))
+                {
+                    await SendAsync(control.StreamId, control.Payload).ConfigureAwait(false);
+                    controlSent++;
+                    if (control.Payload is Cancel cancel && cancel.TransferId == transferId)
+                        return new SenderSendResult(false, true, bytesSent, chunksSent, controlSent, Detail: "Cancel sent.");
+                }
+
+                if (accepted && !finishSent && nextChunk == manifest.TotalChunks)
+                {
+                    await SendAsync(streamId, new Finish(transferId, manifest.TotalBytes, expectedHash.ToArray(), nextChunk)).ConfigureAwait(false);
+                    finishSent = true;
+                    deadline.CancelAfter(stall);
+                }
+
+                ulong length = Math.Min(manifest.ChunkBytes, manifest.TotalBytes - sentThrough);
+                if (accepted && length > 0 && nextChunk - durableChunks < agreedWindowChunks &&
+                    sentThrough - durable + length <= agreedWindowBytes)
+                {
+                    var (data, hash) = Source.ReadChunk(source, manifest, nextChunk);
+                    await SendAsync(streamId, new ChunkData(transferId, nextChunk, sentThrough, data, hash)).ConfigureAwait(false);
+                    bytesSent += length;
+                    chunksSent++;
+                    nextChunk++;
+                    sentThrough += length;
+                    deadline.CancelAfter(stall);
+                    continue;
+                }
+
+                // Preserve a single outstanding read while local controls preempt the wait.
+                pendingRead ??= receiveFrameAsync(ct);
+                controlReady ??= _controls.Reader.WaitToReadAsync(ct).AsTask();
+                if (await Task.WhenAny(controlReady, pendingRead).ConfigureAwait(false) == controlReady)
+                {
+                    await controlReady.ConfigureAwait(false);
+                    controlReady = null;
+                    continue;
+                }
+                var frame = await pendingRead.ConfigureAwait(false);
+                pendingRead = null;
+                if (frame is null)
+                    return Failed(ErrorCode.ErrorInvalidFrame, "Peer disconnected before confirmation. Check status before retrying.");
+                if (frame.Payload is Ping ping)
+                {
+                    await SendAsync(frame.StreamId, new Pong(ping.Nonce, ping.SentAtUtcMs)).ConfigureAwait(false);
+                    controlSent++;
+                    continue;
+                }
+                if (frame.Payload is Pong) continue;
+                if (frame.StreamId != streamId)
+                    return Failed(ErrorCode.ErrorInvalidFrame, "Reply belongs to another stream.");
+
+                switch (frame.Payload)
+                {
+                    case OfferReply reply when !accepted && reply.TransferId == transferId:
+                        if (reply.Decision == OfferDecision.OfferWaitApproval) continue;
+                        if (reply.Decision == OfferDecision.OfferAlreadyCommitted && reply.ExistingReceipt is not null)
+                            return Confirm(reply.ExistingReceipt);
+                        if (reply.Decision is not (OfferDecision.OfferAccept or OfferDecision.OfferResume))
+                            return Failed(reply.ErrorCode == ErrorCode.ErrorUnspecified ? ErrorCode.ErrorUnauthorized : reply.ErrorCode,
+                                $"Offer was not accepted ({reply.Decision}). {reply.Detail}");
+                        if ((reply.Decision == OfferDecision.OfferAccept && reply.ResumeOffsetBytes != 0) ||
+                            (reply.ResumeOffsetBytes > 0 && manifest.SourceMode != SourceMode.SourceResumable) ||
+                            ChunkMath.ResumeChunkIndex(manifest.TotalBytes, manifest.ChunkBytes, reply.ResumeOffsetBytes) is not ulong index)
+                            return Failed(ErrorCode.ErrorInvalidOffset, "Invalid offer resume offset.");
+                        nextChunk = durableChunks = index;
+                        sentThrough = durable = reply.ResumeOffsetBytes;
+                        accepted = true;
+                        deadline.CancelAfter(stall);
+                        break;
+
+                    case ChunkAck ack when accepted && ack.TransferId == transferId:
+                        if (ack.Status != AckStatus.AckProgress)
+                            return Failed(ack.ErrorCode == ErrorCode.ErrorUnspecified ? ErrorCode.ErrorInvalidFrame : ack.ErrorCode,
+                                $"Receiver reported {ack.Status}. Reconcile status before retrying. {ack.Detail}");
+                        if (ack.DurableOffset < durable || ack.DurableOffset > ack.BytesWritten || ack.BytesWritten > sentThrough ||
+                            ChunkMath.ResumeChunkIndex(manifest.TotalBytes, manifest.ChunkBytes, ack.DurableOffset) is not ulong count)
+                            return Failed(ErrorCode.ErrorInvalidOffset, "Invalid durable progress acknowledgment.");
+                        if (ack.DurableOffset > durable)
+                        {
+                            durable = ack.DurableOffset;
+                            durableChunks = count;
+                            deadline.CancelAfter(stall);
+                        }
+                        break;
+                    case Receipt receipt when finishSent:
+                        return Confirm(receipt);
+                    case BridgeError error:
+                        return Failed(error.Code, error.Message);
+                    case Cancel cancel when cancel.TransferId == transferId:
+                        return new SenderSendResult(false, true, bytesSent, chunksSent, controlSent, Detail: cancel.Reason);
+                    default:
+                        return Failed(ErrorCode.ErrorInvalidFrame, "Unexpected reply for the current transfer.");
+                }
             }
         }
-        return (cancelSent, count);
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            return Failed(ErrorCode.ErrorStalledTimeout, "Transfer stalled. Check status before retrying.");
+        }
+        finally
+        {
+            await deadline.CancelAsync().ConfigureAwait(false);
+        }
     }
 
     private ulong NextSeq() => Interlocked.Increment(ref _seqNo);

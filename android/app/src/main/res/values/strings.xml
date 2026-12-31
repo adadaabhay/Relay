@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">SilentBridge</string>
-    <string name="g1_placeholder_title">SilentBridge</string>
+    <string name="app_name">Relay</string>
+    <string name="g1_placeholder_title">Relay</string>
     <string name="g1_status_idle">Idle (explicit session required)</string>
     <string name="g1_action_pair_code">Pair with code</string>
     <string name="g1_action_pair_qr">Pair with QR</string>
@@ -11,11 +11,10 @@
 
     <!-- G3 Share & notification strings -->
     <string name="g3_notification_channel_name">Active transfers</string>
-    <string name="g3_share_title">Share with SilentBridge</string>
+    <string name="g3_share_title">Share with Relay</string>
     <string name="g3_share_peer_unavailable">Peer unavailable — open app when ready</string>
     <string name="g3_share_send">Accept and send</string>
     <string name="g3_share_cancel">Cancel</string>
-    <string name="g3_status_checking">Checking status</string>
 
     <!-- G4 Browse strings -->
     <string name="g4_browse_title">Approved folders</string>

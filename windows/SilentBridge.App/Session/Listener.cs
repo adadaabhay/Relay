@@ -18,6 +18,8 @@ public sealed class LiveTlsSession : IAsyncDisposable
     private readonly TcpClient _client;
     private readonly SslStream _sslStream;
     private readonly StreamingFrameDecoder _decoder = new();
+    private readonly Queue<Envelope> _pendingFrames = new();
+    private readonly byte[] _readBuffer = new byte[16 * 1024];
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private int _disposed;
 
@@ -49,11 +51,8 @@ public sealed class LiveTlsSession : IAsyncDisposable
         }
     }
 
-    public async Task<Envelope?> ReceiveNextEnvelopeAsync(CancellationToken cancellationToken = default)
-    {
-        var pending = new Queue<Envelope>();
-        return await ReceiveNextEnvelopeAsync(pending, cancellationToken).ConfigureAwait(false);
-    }
+    public Task<Envelope?> ReceiveNextEnvelopeAsync(CancellationToken cancellationToken = default) =>
+        ReceiveNextEnvelopeAsync(_pendingFrames, cancellationToken);
 
     public async Task<Envelope?> ReceiveNextEnvelopeAsync(Queue<Envelope> pendingFrames, CancellationToken cancellationToken = default)
     {
@@ -62,12 +61,11 @@ public sealed class LiveTlsSession : IAsyncDisposable
             return queued;
         }
 
-        byte[] readBuf = new byte[16 * 1024];
         var batch = new List<Envelope>(4);
 
         while (true)
         {
-            int read = await _sslStream.ReadAsync(readBuf, cancellationToken).ConfigureAwait(false);
+            int read = await _sslStream.ReadAsync(_readBuffer, cancellationToken).ConfigureAwait(false);
             if (read == 0)
             {
                 var eofErr = _decoder.CheckEof();
@@ -78,7 +76,7 @@ public sealed class LiveTlsSession : IAsyncDisposable
                 return null;
             }
 
-            if (!_decoder.Feed(readBuf.AsSpan(0, read), batch))
+            if (!_decoder.Feed(_readBuffer.AsSpan(0, read), batch))
             {
                 var err = _decoder.TerminalError!;
                 throw new InvalidDataException($"Frame error: {err.Code} ({err.Detail}).");

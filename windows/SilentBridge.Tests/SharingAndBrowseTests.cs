@@ -231,6 +231,8 @@ public sealed class SharingAndBrowseTests : IDisposable
         var confirmed = picker.RequestCopyToInbox("peer-1", grant.GrantId, entry.ItemId, userConfirmed: true);
         Assert.True(confirmed.Allowed);
         Assert.NotNull(confirmed.Source);
+        using var active = confirmed.Source.OpenReadStream();
+        Assert.Equal((int)'r', active.ReadByte());
 
         // Raw path / traversal handle is denied.
         Assert.IsType<BrowseOpenResult.AccessDenied>(root.Open("peer-1", grant.GrantId, "../inbox/secret.txt", true));
@@ -238,6 +240,9 @@ public sealed class SharingAndBrowseTests : IDisposable
 
         // Revoking root clears page cache and denies old handle immediately.
         picker.RevokeRoot(grant.GrantId);
+        Assert.Throws<UnauthorizedAccessException>(() => active.ReadByte());
+        Assert.Throws<UnauthorizedAccessException>(() => confirmed.Source.OpenReadStream());
+        Assert.True(confirmed.Source.IsGrantExpired);
         Assert.Empty(picker.GetCachedPage(grant.GrantId));
         Assert.IsType<BrowseOpenResult.AccessDenied>(root.Open("peer-1", grant.GrantId, entry.ItemId, true));
         Assert.IsType<BrowseListResult.AccessDenied>(root.List("peer-1", grant.GrantId, SharedRoot.RootParentId));

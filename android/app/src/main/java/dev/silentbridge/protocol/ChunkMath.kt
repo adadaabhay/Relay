@@ -21,6 +21,13 @@ object ChunkMath {
         val finalChunkLength: UInt,
     )
 
+    internal fun resumeChunkIndex(offer: Offer, offset: ULong): ULong? {
+        if (offer.chunkBytes !in 1u..BridgeConstants.DEFAULT_CHUNK_BYTES.toUInt() || offset > offer.totalBytes) return null
+        if (offset == offer.totalBytes) return plan(offer.totalBytes, offer.chunkBytes).totalChunks
+        if (offset % offer.chunkBytes.toULong() != 0uL) return null
+        return offset / offer.chunkBytes.toULong()
+    }
+
     fun plan(totalBytes: ULong, chunkBytes: UInt): ChunkPlan {
         require(chunkBytes > 0u && chunkBytes <= BridgeConstants.DEFAULT_CHUNK_BYTES.toUInt()) {
             "chunkBytes must be in 1..${BridgeConstants.DEFAULT_CHUNK_BYTES}, got $chunkBytes"

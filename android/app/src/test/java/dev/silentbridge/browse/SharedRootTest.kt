@@ -72,6 +72,17 @@ class SharedRootTest {
     }
 
     @Test
+    fun expiredOrUnreadableItemsAreDenied() {
+        val registry = SharedRootRegistry()
+        val item = SharedItemNode("i", "root", "missing.txt", false, 16uL, 1uL)
+        val expired = registry.registerSyntheticGrant("peer", "root", listOf(item), expiresAtUtcMs = 1L)
+        assertFalse(registry.isGrantActive(expired.grantId))
+        assertTrue(registry.list(expired.grantId, "root") is ListResult.AccessDenied)
+        val grant = registry.registerSyntheticGrant("peer", "root", listOf(item))
+        assertTrue(registry.open(grant.grantId, "i") is OpenResult.AccessDenied)
+    }
+
+    @Test
     fun midReadRevokeExpiredSessionAndPcPullConfirmationEnforced() {
         val registry = SharedRootRegistry()
         var otherFileRead = false

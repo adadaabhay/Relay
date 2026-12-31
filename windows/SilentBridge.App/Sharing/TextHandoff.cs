@@ -96,7 +96,7 @@ public sealed class TextHandoff
         }
         if (!isPanelFocused)
         {
-            return new TextSendResult.Rejected(ErrorCode.ErrorUnauthorized, "SilentBridge panel must be focused to read/send deliberate text.");
+            return new TextSendResult.Rejected(ErrorCode.ErrorUnauthorized, "Relay panel must be focused to read/send deliberate text.");
         }
         if (!isPeerOnline)
         {
@@ -181,7 +181,7 @@ public sealed class TextHandoff
         }
         if (!isPanelFocused)
         {
-            return new TextCopyResult.Rejected(ErrorCode.ErrorUnauthorized, "Focus SilentBridge panel before copying text.");
+            return new TextCopyResult.Rejected(ErrorCode.ErrorUnauthorized, "Focus Relay panel before copying text.");
         }
 
         StoredTextOffer? offer;

@@ -9,6 +9,8 @@ import dev.silentbridge.protocol.EnvelopePayload
 import dev.silentbridge.protocol.ErrorCode
 import dev.silentbridge.protocol.Finish
 import dev.silentbridge.protocol.Offer
+import dev.silentbridge.protocol.Receipt
+import dev.silentbridge.protocol.SourceMode
 import java.security.MessageDigest
 
 sealed interface SenderStep {
@@ -20,17 +22,7 @@ sealed interface SenderStep {
     data class Failed(val errorCode: ErrorCode, val detail: String) : SenderStep
 }
 
-/**
- * Bounded-window sender coordinator (G2 2.3, F07, F10, F11).
- *
- * Guarantees:
- * - Outbound record is persisted BEFORE sending first Offer (via prepareOffer()).
- * - Interleaved control frames (Cancel, Ping, Pong, RevokeNotice) ALWAYS preempt bulk chunks.
- * - In-flight window strictly bounded by agreedWindowChunks (<= 8) & agreedWindowBytes (<= 16 MiB).
- * - Short final windows and exact-multiple empty final windows emit Finish without deadlocking.
- * - Payload-progress stall timeout (30s) ignores unrelated Ping/Pong control frames.
- * - Retries from ACK_RETRY_FROM are bounded by MAX_RECONNECT_ATTEMPTS (4).
- */
+/** Sends a bounded window and waits for a matching receipt after Finish. */
 class Sender(
     private val peerId: String,
     val offer: Offer,
@@ -42,22 +34,27 @@ class Sender(
     nowUtcMs: Long = 0L,
 ) {
     private val pendingControl = ArrayDeque<EnvelopePayload>()
-    private var nextChunkIndex: ULong =
-        if (offer.chunkBytes == 0u) 0uL else startOffsetBytes / offer.chunkBytes.toULong()
+    private var nextChunkIndex: ULong = requireNotNull(ChunkMath.resumeChunkIndex(offer, startOffsetBytes)) {
+        "startOffsetBytes must be a chunk boundary or EOF: $startOffsetBytes"
+    }
     private var nextOffsetBytes: ULong = startOffsetBytes
-    private var inFlightChunks: Int = 0
-    private var inFlightBytes: ULong = 0uL
+    private var durableChunks: ULong = nextChunkIndex
     private var durableOffset: ULong = startOffsetBytes
-    private var finishSent: Boolean = false
+    private var sentDigest: ByteArray? = null
+    private var receiptAccepted: Boolean = false
+    private var acknowledgedWritten: ULong = startOffsetBytes
     private var retryCount: Int = 0
     private var lastPayloadProgressUtcMs: Long = nowUtcMs
     private var canceled: Boolean = false
 
     init {
+        require(offer.totalChunks == ChunkMath.plan(offer.totalBytes, offer.chunkBytes).totalChunks) {
+            "Offered chunk count does not match the file size"
+        }
         require(agreedWindowChunks in 1..BridgeConstants.MAX_WINDOW_CHUNKS)
-        require(agreedWindowBytes <= BridgeConstants.MAX_WINDOW_BYTES.toULong())
-        require(startOffsetBytes == 0uL || (offer.chunkBytes > 0u && startOffsetBytes % offer.chunkBytes.toULong() == 0uL)) {
-            "startOffsetBytes must align to chunkBytes"
+        require(agreedWindowBytes in offer.chunkBytes.toULong()..BridgeConstants.MAX_WINDOW_BYTES.toULong())
+        require(startOffsetBytes == 0uL || offer.sourceMode == SourceMode.SOURCE_RESUMABLE) {
+            "This source cannot resume at a nonzero offset"
         }
     }
 
@@ -92,7 +89,7 @@ class Sender(
     }
 
     fun isStalled(nowUtcMs: Long): Boolean {
-        if (finishSent || canceled) return false
+        if (receiptAccepted || canceled) return false
         val timeoutMs = BridgeConstants.STALLED_STREAM_TIMEOUT_SECONDS * 1_000L
         return (nowUtcMs - lastPayloadProgressUtcMs) >= timeoutMs
     }
@@ -105,6 +102,7 @@ class Sender(
         if (canceled) {
             return SenderStep.Failed(ErrorCode.ERROR_REVOKED, "canceled locally")
         }
+        if (receiptAccepted) return SenderStep.Complete
         if (isStalled(nowUtcMs)) {
             return SenderStep.Failed(
                 ErrorCode.ERROR_STALLED_TIMEOUT,
@@ -112,41 +110,30 @@ class Sender(
             )
         }
 
-        // Priority 2: Valid 0-byte file completes with zero chunks (no phantom chunk).
-        if (offer.totalBytes == 0uL) {
-            return if (!finishSent) {
-                finishSent = true
-                SenderStep.SendFinish(Finish(offer.transferId, 0uL, finalFileSha256, 0uL))
-            } else {
-                SenderStep.Complete
+        // Emit Finish after all chunks, then wait for the matching receipt.
+        if (nextChunkIndex == offer.totalChunks) {
+            if (sentDigest != null) return SenderStep.WaitForAck
+            if (finalFileSha256.size != BridgeConstants.DIGEST_BYTES) {
+                return SenderStep.Failed(ErrorCode.ERROR_DIGEST_MISMATCH, "finish digest must be 32 bytes")
             }
+            val finish = Finish(
+                transferId = offer.transferId,
+                totalBytes = offer.totalBytes,
+                finalFileSha256 = finalFileSha256.copyOf(),
+                totalChunks = offer.totalChunks,
+            )
+            sentDigest = finalFileSha256.copyOf()
+            lastPayloadProgressUtcMs = nowUtcMs
+            return SenderStep.SendFinish(finish)
         }
 
-        // Priority 3: All chunks transmitted -> emit ordered Finish immediately even on short/empty final window.
-        if (nextChunkIndex >= offer.totalChunks) {
-            return if (!finishSent) {
-                finishSent = true
-                SenderStep.SendFinish(
-                    Finish(
-                        transferId = offer.transferId,
-                        totalBytes = offer.totalBytes,
-                        finalFileSha256 = finalFileSha256,
-                        totalChunks = offer.totalChunks,
-                    ),
-                )
-            } else if (durableOffset < offer.totalBytes && inFlightChunks > 0) {
-                SenderStep.WaitForAck
-            } else {
-                SenderStep.Complete
-            }
-        }
-
-        val plan = ChunkMath.plan(offer.totalBytes, offer.chunkBytes)
         val remaining = offer.totalBytes - nextOffsetBytes
-        val chunkLen = minOf(plan.chunkBytes.toULong(), remaining)
+        val chunkLen = minOf(offer.chunkBytes.toULong(), remaining)
 
         // Respect bounded uncommitted window (8 chunks / 16 MiB).
-        if (inFlightChunks >= agreedWindowChunks || inFlightBytes + chunkLen > agreedWindowBytes) {
+        if (nextChunkIndex - durableChunks >= agreedWindowChunks.toULong() ||
+            nextOffsetBytes - durableOffset + chunkLen > agreedWindowBytes
+        ) {
             return SenderStep.WaitForAck
         }
 
@@ -165,31 +152,59 @@ class Sender(
 
         nextChunkIndex += 1uL
         nextOffsetBytes += chunkLen
-        inFlightChunks += 1
-        inFlightBytes += chunkLen
         lastPayloadProgressUtcMs = nowUtcMs
         return SenderStep.SendChunk(chunk)
     }
 
+    fun onReceipt(receipt: Receipt): SenderStep {
+        if (canceled) return SenderStep.Failed(ErrorCode.ERROR_REVOKED, "canceled locally")
+        val digest = sentDigest
+            ?: return SenderStep.Failed(ErrorCode.ERROR_INVALID_FRAME, "receipt received before Finish")
+        if (receipt.transferId != offer.transferId) {
+            return SenderStep.Failed(ErrorCode.ERROR_INVALID_FRAME, "receipt transfer_id mismatch")
+        }
+        if (receipt.totalBytes != offer.totalBytes) {
+            return SenderStep.Failed(ErrorCode.ERROR_SIZE_CONFLICT, "receipt size mismatch")
+        }
+        if (receipt.finalFileSha256.size != BridgeConstants.DIGEST_BYTES ||
+            !MessageDigest.isEqual(receipt.finalFileSha256, digest)
+        ) {
+            return SenderStep.Failed(ErrorCode.ERROR_DIGEST_MISMATCH, "receipt digest mismatch")
+        }
+        receiptAccepted = true
+        return SenderStep.Complete
+    }
+
     fun onAck(ack: ChunkAck, nowUtcMs: Long): SenderStep? {
+        if (receiptAccepted) {
+            return SenderStep.Failed(ErrorCode.ERROR_INVALID_FRAME, "acknowledgment received after receipt")
+        }
         if (ack.transferId != offer.transferId) {
             return SenderStep.Failed(ErrorCode.ERROR_INVALID_OFFSET, "ack transfer_id mismatch")
         }
         when (ack.status) {
             AckStatus.ACK_PROGRESS -> {
+                val durableIndex = ChunkMath.resumeChunkIndex(offer, ack.durableOffset)
+                if (durableIndex == null || ack.durableOffset > ack.bytesWritten || ack.bytesWritten > nextOffsetBytes) {
+                    return SenderStep.Failed(ErrorCode.ERROR_INVALID_OFFSET, "acknowledgment exceeds sent data or splits a chunk")
+                }
                 if (ack.durableOffset > durableOffset) {
-                    val delta = ack.durableOffset - durableOffset
                     durableOffset = ack.durableOffset
-                    inFlightBytes = if (delta >= inFlightBytes) 0uL else inFlightBytes - delta
-                    inFlightChunks = ((nextOffsetBytes - durableOffset) / offer.chunkBytes.toULong()).toInt()
+                    durableChunks = durableIndex
                     lastPayloadProgressUtcMs = nowUtcMs
-                } else if (ack.bytesWritten > durableOffset) {
-                    // Window flush can proceed even before durableOffset catches up.
+                }
+                if (ack.bytesWritten > acknowledgedWritten) {
+                    acknowledgedWritten = ack.bytesWritten
                     lastPayloadProgressUtcMs = nowUtcMs
                 }
                 return null
             }
             AckStatus.ACK_RETRY_FROM -> {
+                val retryChunkIndex = ChunkMath.resumeChunkIndex(offer, ack.retryFromOffset)
+                    ?: return SenderStep.Failed(ErrorCode.ERROR_INVALID_OFFSET, "invalid retry offset ${ack.retryFromOffset}")
+                if (ack.retryFromOffset !in durableOffset..nextOffsetBytes) {
+                    return SenderStep.Failed(ErrorCode.ERROR_INVALID_OFFSET, "retry offset outside current window")
+                }
                 if (retryCount >= BridgeConstants.MAX_RECONNECT_ATTEMPTS) {
                     return SenderStep.Failed(
                         ErrorCode.ERROR_STALLED_TIMEOUT,
@@ -199,10 +214,10 @@ class Sender(
                 retryCount += 1
                 durableOffset = ack.retryFromOffset
                 nextOffsetBytes = ack.retryFromOffset
-                nextChunkIndex = if (offer.chunkBytes == 0u) 0uL else ack.retryFromOffset / offer.chunkBytes.toULong()
-                inFlightChunks = 0
-                inFlightBytes = 0uL
-                finishSent = false
+                nextChunkIndex = retryChunkIndex
+                durableChunks = retryChunkIndex
+                sentDigest = null
+                acknowledgedWritten = ack.retryFromOffset
                 lastPayloadProgressUtcMs = nowUtcMs
                 return null
             }

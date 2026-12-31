@@ -604,7 +604,7 @@ public static class TlsProbe
         }
         catch (PlatformNotSupportedException)
         {
-            return $"{ssl.CipherAlgorithm}/{ssl.HashAlgorithm}";
+            return "Cipher suite unavailable on this platform";
         }
     }
 }

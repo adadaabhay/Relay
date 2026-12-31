@@ -61,22 +61,22 @@ public sealed class VectorTests
     public void ProtocolConstants_MatchExpectedJsonVerbatim()
     {
         var c = ExpectedDoc.RootElement.GetProperty("protocol_constants");
-        Assert.Equal(c.GetProperty("PROTOCOL_MAJOR").GetUInt32(), BridgeConstants.ProtocolMajor);
-        Assert.Equal(c.GetProperty("PROTOCOL_MINOR").GetUInt32(), BridgeConstants.ProtocolMinor);
-        Assert.Equal(c.GetProperty("FRAME_HEADER_BYTES").GetInt32(), BridgeConstants.FrameHeaderBytes);
-        Assert.Equal(c.GetProperty("FRAME_TYPE_ENVELOPE").GetByte(), BridgeConstants.FrameTypeEnvelope);
-        Assert.Equal(c.GetProperty("MAX_FRAME_BYTES").GetUInt32(), BridgeConstants.MaxFrameBytes);
-        Assert.Equal(c.GetProperty("DEFAULT_CHUNK_BYTES").GetUInt32(), BridgeConstants.DefaultChunkBytes);
-        Assert.Equal(c.GetProperty("MAX_WINDOW_CHUNKS").GetUInt32(), BridgeConstants.MaxWindowChunks);
-        Assert.Equal(c.GetProperty("MAX_WINDOW_BYTES").GetUInt32(), BridgeConstants.MaxWindowBytes);
-        Assert.Equal(c.GetProperty("DIGEST_BYTES").GetInt32(), BridgeConstants.DigestBytes);
-        Assert.Equal(c.GetProperty("MAX_TEXT_BYTES").GetInt32(), BridgeConstants.MaxTextBytes);
-        Assert.Equal(c.GetProperty("TEXT_OFFER_TTL_SECONDS").GetInt32(), BridgeConstants.TextOfferTtlSeconds);
-        Assert.Equal(c.GetProperty("RECEIPT_RETENTION_COUNT").GetInt32(), BridgeConstants.ReceiptRetentionCount);
-        Assert.Equal(c.GetProperty("MAX_RECONNECT_ATTEMPTS").GetInt32(), BridgeConstants.MaxReconnectAttempts);
-        Assert.Equal(c.GetProperty("STALLED_STREAM_TIMEOUT_SECONDS").GetInt32(), BridgeConstants.StalledStreamTimeoutSeconds);
-        Assert.Equal(c.GetProperty("MAX_BROWSE_PAGE_SIZE").GetUInt32(), BridgeConstants.MaxBrowsePageSize);
-        Assert.Equal(c.GetProperty("EMPTY_SHA256_HEX").GetString(), BridgeConstants.EmptySha256Hex);
+        Assert.Equal(BridgeConstants.ProtocolMajor, c.GetProperty("PROTOCOL_MAJOR").GetUInt32());
+        Assert.Equal(BridgeConstants.ProtocolMinor, c.GetProperty("PROTOCOL_MINOR").GetUInt32());
+        Assert.Equal(BridgeConstants.FrameHeaderBytes, c.GetProperty("FRAME_HEADER_BYTES").GetInt32());
+        Assert.Equal(BridgeConstants.FrameTypeEnvelope, c.GetProperty("FRAME_TYPE_ENVELOPE").GetByte());
+        Assert.Equal(BridgeConstants.MaxFrameBytes, c.GetProperty("MAX_FRAME_BYTES").GetUInt32());
+        Assert.Equal(BridgeConstants.DefaultChunkBytes, c.GetProperty("DEFAULT_CHUNK_BYTES").GetUInt32());
+        Assert.Equal(BridgeConstants.MaxWindowChunks, c.GetProperty("MAX_WINDOW_CHUNKS").GetUInt32());
+        Assert.Equal(BridgeConstants.MaxWindowBytes, c.GetProperty("MAX_WINDOW_BYTES").GetUInt32());
+        Assert.Equal(BridgeConstants.DigestBytes, c.GetProperty("DIGEST_BYTES").GetInt32());
+        Assert.Equal(BridgeConstants.MaxTextBytes, c.GetProperty("MAX_TEXT_BYTES").GetInt32());
+        Assert.Equal(BridgeConstants.TextOfferTtlSeconds, c.GetProperty("TEXT_OFFER_TTL_SECONDS").GetInt32());
+        Assert.Equal(BridgeConstants.ReceiptRetentionCount, c.GetProperty("RECEIPT_RETENTION_COUNT").GetInt32());
+        Assert.Equal(BridgeConstants.MaxReconnectAttempts, c.GetProperty("MAX_RECONNECT_ATTEMPTS").GetInt32());
+        Assert.Equal(BridgeConstants.StalledStreamTimeoutSeconds, c.GetProperty("STALLED_STREAM_TIMEOUT_SECONDS").GetInt32());
+        Assert.Equal(BridgeConstants.MaxBrowsePageSize, c.GetProperty("MAX_BROWSE_PAGE_SIZE").GetUInt32());
+        Assert.Equal(BridgeConstants.EmptySha256Hex, c.GetProperty("EMPTY_SHA256_HEX").GetString());
     }
 
     [Fact]

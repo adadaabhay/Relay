@@ -176,7 +176,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } else {
-            statusText.text = "Paced Send FGS started (enter host/port/fingerprint for TLS exchange)"
+            statusText.text = "Lifecycle simulation started. Enter host, port and fingerprint for a TLS exchange."
         }
         refreshLog()
     }
@@ -214,7 +214,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onStopClicked() {
         startService(TransferProbeService.stopIntent(this))
-        statusText.text = "Explicit Stop sent (auto-restart disabled)"
+        statusText.text = "Stop requested for the lifecycle simulation"
         eventLog.record("UI", "Stop clicked")
         refreshLog()
     }

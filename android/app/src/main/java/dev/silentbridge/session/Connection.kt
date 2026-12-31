@@ -131,7 +131,7 @@ object PlatformTlsConfig {
         keyManagerFactory: KeyManagerFactory,
         allowSelfSignedForPinning: Boolean = true,
     ): SSLContext {
-        require(allowSelfSignedForPinning) { "SilentBridge uses offline pinned mutual TLS only" }
+        require(allowSelfSignedForPinning) { "Relay uses offline pinned mutual TLS only" }
         val sslContext = SSLContext.getInstance("TLS")
         val pinDeferredTrustManager = arrayOf<TrustManager>(
             object : X509TrustManager {

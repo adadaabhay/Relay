@@ -57,7 +57,8 @@ object EphemeralIdentity {
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,
         )
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
+            // TLS signs a precomputed digest. Certificate generation still uses SHA-256.
+            .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_NONE)
             .setCertificateSubject(X500Principal("CN=SilentBridgeProbe"))
             .setCertificateSerialNumber(BigInteger.valueOf(now))
             .setCertificateNotBefore(notBefore)

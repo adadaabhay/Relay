@@ -301,7 +301,7 @@ public sealed class Outbox
             return new OfferResolution(
                 OfferResolutionState.Waiting,
                 offerId,
-                "Waiting for peer to open SilentBridge.");
+                "Waiting for peer to open Relay.");
         }
 
         return new OfferResolution(

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Read-only Windows G0 inventory and local TCP loopback bind probe for SilentBridge.
+    Read-only Windows G0 inventory and local TCP loopback bind probe for Relay.
 
 .DESCRIPTION
     Implements Gate G0 item 0.1 (F01, F04, F05) from HANDOFF.md:
@@ -77,7 +77,7 @@ function Get-FirewallProbeRules {
     foreach ($line in $output) {
         if ($line -match '^Rule Name:\s*(.+)$') {
             $name = $Matches[1].Trim()
-            if ($name -match 'SilentBridge|Bridge\.Probe|win-probe') {
+            if ($name -match 'Relay|SilentBridge|Bridge\.Probe|win-probe') {
                 $rules += $name
             }
         }
@@ -166,7 +166,7 @@ public static MEMORYSTATUSEX Query() {
 }
 
 Write-Output '============================================================'
-Write-Output 'SilentBridge G0 Windows Inventory Probe (READ-ONLY)'
+Write-Output 'Relay G0 Windows Inventory Probe (READ-ONLY)'
 Write-Output ('Timestamp (UTC): {0:O}' -f [DateTime]::UtcNow)
 Write-Output '============================================================'
 
@@ -347,7 +347,7 @@ if (-not $isLocalIp) {
 
 $rulesBefore = Get-FirewallProbeRules
 if ($rulesBefore.Available) {
-    Write-Output "  Firewall rules matching SilentBridge/Bridge.Probe/win-probe BEFORE: $($rulesBefore.Count)"
+    Write-Output "  Firewall rules matching Relay/SilentBridge/Bridge.Probe/win-probe BEFORE: $($rulesBefore.Count)"
 } else {
     Write-Output "  Firewall rule check BEFORE: UNAVAILABLE ($($rulesBefore.Note))"
 }
@@ -422,7 +422,7 @@ if ($afterCheck.Checked) {
     Write-Output "  Listed after close : UNAVAILABLE ($($afterCheck.Source)); port immediately reusable & re-closed=$rebindAfterCloseOk"
 }
 if ($rulesAfter.Available) {
-    Write-Output "  Firewall rules matching SilentBridge/Bridge.Probe/win-probe AFTER : $($rulesAfter.Count)"
+    Write-Output "  Firewall rules matching Relay/SilentBridge/Bridge.Probe/win-probe AFTER : $($rulesAfter.Count)"
 } else {
     Write-Output "  Firewall rule check AFTER : UNAVAILABLE ($($rulesAfter.Note))"
 }

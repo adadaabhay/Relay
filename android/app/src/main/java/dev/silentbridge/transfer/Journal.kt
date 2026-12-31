@@ -302,7 +302,8 @@ class Journal(
         val manifestHex = BridgeConstants.bytesToHex(manifestSha256)
         val existing = db.get(transferId)
         if (existing != null) {
-            if (existing.peerId != peerId || existing.manifestSha256Hex != manifestHex) {
+            if (existing.direction != TransferDirection.OUTBOUND || existing.peerId != peerId ||
+                existing.manifestSha256Hex != manifestHex || existing.totalBytes != totalBytes || existing.sourceRef != sourceRef) {
                 throw IllegalStateException("Transfer ID collision or metadata conflict for $transferId")
             }
             return existing
@@ -341,11 +342,19 @@ class Journal(
         totalBytes: ULong,
         nowUtcMs: Long,
     ): JournalEntry {
+        val manifestHex = BridgeConstants.bytesToHex(manifestSha256)
+        db.get(transferId)?.let { existing ->
+            check(existing.direction == TransferDirection.INBOUND && existing.peerId == peerId &&
+                existing.state == TransferState.TRANSFER_STAGING && existing.manifestSha256Hex == manifestHex &&
+                existing.totalBytes == totalBytes && existing.stagingIdentity == stagingIdentity && existing.finalPath == finalPath
+            ) { "Transfer $transferId already exists with a different state, owner or destination" }
+            return existing
+        }
         val entry = JournalEntry(
             peerId = peerId,
             transferId = transferId,
             direction = TransferDirection.INBOUND,
-            manifestSha256Hex = BridgeConstants.bytesToHex(manifestSha256),
+            manifestSha256Hex = manifestHex,
             state = TransferState.TRANSFER_STAGING,
             totalBytes = totalBytes,
             durableOffset = 0uL,
@@ -366,11 +375,11 @@ class Journal(
         nowUtcMs: Long,
     ): JournalEntry {
         val entry = requireOwned(peerId, transferId)
-        require(durableOffset >= entry.durableOffset) {
-            "durableOffset cannot regress: ${entry.durableOffset} -> $durableOffset"
+        check(entry.state == TransferState.TRANSFER_STAGING) { "Cannot checkpoint transfer in ${entry.state}" }
+        require(durableOffset in entry.durableOffset..entry.totalBytes) {
+            "Offset $durableOffset must be between ${entry.durableOffset} and ${entry.totalBytes}"
         }
         val updated = entry.copy(
-            state = TransferState.TRANSFER_STAGING,
             durableOffset = durableOffset,
             updatedAtUtcMs = nowUtcMs,
         )
@@ -390,11 +399,12 @@ class Journal(
         nowUtcMs: Long,
     ): JournalEntry {
         val entry = requireOwned(peerId, transferId)
+        check(entry.state == TransferState.TRANSFER_STAGING && entry.totalBytes == expectedBytes &&
+            entry.stagingIdentity == stagingIdentity && entry.finalPath == finalPath
+        ) { "Transfer $transferId does not match the staged object" }
+        require(expectedFileSha256.size == BridgeConstants.DIGEST_BYTES)
         val updated = entry.copy(
             state = TransferState.TRANSFER_PREPARED,
-            stagingIdentity = stagingIdentity,
-            finalPath = finalPath,
-            totalBytes = expectedBytes,
             durableOffset = expectedBytes,
             expectedFileSha256Hex = BridgeConstants.bytesToHex(expectedFileSha256),
             updatedAtUtcMs = nowUtcMs,
@@ -414,15 +424,17 @@ class Journal(
         nowUtcMs: Long,
     ): Receipt {
         val entry = requireOwned(peerId, transferId)
-        if (entry.state == TransferState.TRANSFER_COMMITTED && !entry.receiptEvicted) {
+        check(!entry.receiptEvicted && entry.totalBytes == totalBytes &&
+            finalFileSha256.size == BridgeConstants.DIGEST_BYTES &&
+            entry.expectedFileSha256Hex == BridgeConstants.bytesToHex(finalFileSha256)
+        ) { "Transfer $transferId has no matching prepared receipt data" }
+        if (entry.state == TransferState.TRANSFER_COMMITTED) {
             return entry.toReceipt(alreadyCommitted = true)
         }
+        check(entry.state == TransferState.TRANSFER_PREPARED) { "Cannot commit transfer in ${entry.state}" }
         val seq = db.nextCommitSequence(peerId)
         val committed = entry.copy(
             state = TransferState.TRANSFER_COMMITTED,
-            expectedFileSha256Hex = BridgeConstants.bytesToHex(finalFileSha256),
-            totalBytes = totalBytes,
-            durableOffset = totalBytes,
             finalObjectIdentity = finalObjectIdentity,
             committedAtUtcMs = nowUtcMs,
             reviewReason = ReviewReason.REVIEW_REASON_UNSPECIFIED,
@@ -515,13 +527,7 @@ class Journal(
 
             TransferState.TRANSFER_COMMITTED -> RecoveryResult.Committed(entry.toReceipt(alreadyCommitted = true))
 
-            TransferState.TRANSFER_CANCELING -> {
-                if (entry.stagingIdentity.isNotEmpty() && probe.stagingExists(entry.stagingIdentity)) {
-                    probe.deleteStaging(entry.stagingIdentity)
-                }
-                db.upsert(entry.copy(state = TransferState.TRANSFER_CANCELED, updatedAtUtcMs = nowUtcMs))
-                RecoveryResult.CompleteCancel("cleanup completed; transfer canceled")
-            }
+            TransferState.TRANSFER_CANCELING -> finishCancel(entry, probe, nowUtcMs)
 
             TransferState.TRANSFER_CANCELED -> RecoveryResult.Canceled
 
@@ -549,35 +555,28 @@ class Journal(
         if (entry.peerId != peerId) {
             return CancelResult(CancelOutcome.CANCEL_REVIEW, reviewReason = ReviewReason.REVIEW_METADATA_CONFLICT, detail = "foreign peer")
         }
-        if (entry.receiptEvicted) {
-            return CancelResult(CancelOutcome.CANCEL_REVIEW, reviewReason = ReviewReason.REVIEW_RECEIPT_EVICTED, detail = "receipt evicted")
+        if (entry.state == TransferState.TRANSFER_OFFERED || entry.state == TransferState.TRANSFER_STAGING) {
+            db.upsert(entry.copy(state = TransferState.TRANSFER_CANCELING, updatedAtUtcMs = nowUtcMs))
         }
+        return recover(peerId, transferId, null, probe, consentActive, nowUtcMs).asCancelResult()
+    }
 
-        return when (entry.state) {
-            TransferState.TRANSFER_CANCELED -> CancelResult(CancelOutcome.CANCEL_ALREADY_CANCELED, detail = "already canceled")
-            TransferState.TRANSFER_COMMITTED -> CancelResult(
-                outcome = CancelOutcome.CANCEL_ALREADY_COMMITTED,
-                receipt = entry.toReceipt(alreadyCommitted = true),
-                detail = "already committed before cancel",
-            )
-            TransferState.TRANSFER_OFFERED, TransferState.TRANSFER_STAGING, TransferState.TRANSFER_CANCELING -> {
-                db.upsert(entry.copy(state = TransferState.TRANSFER_CANCELING, updatedAtUtcMs = nowUtcMs))
-                if (entry.stagingIdentity.isNotEmpty() && probe.stagingExists(entry.stagingIdentity)) {
-                    probe.deleteStaging(entry.stagingIdentity)
-                }
-                db.upsert(entry.copy(state = TransferState.TRANSFER_CANCELED, updatedAtUtcMs = nowUtcMs))
-                CancelResult(CancelOutcome.CANCEL_COMPLETE, detail = "canceled and staging cleaned")
-            }
-            TransferState.TRANSFER_PREPARED -> when (val rec = recover(peerId, transferId, null, probe, consentActive, nowUtcMs)) {
-                is RecoveryResult.Committed -> CancelResult(CancelOutcome.CANCEL_ALREADY_COMMITTED, receipt = rec.receipt)
-                is RecoveryResult.FinishPublication -> CancelResult(CancelOutcome.CANCEL_ALREADY_COMMITTED, receipt = rec.receipt)
-                is RecoveryResult.Canceled, is RecoveryResult.CompleteCancel -> CancelResult(CancelOutcome.CANCEL_COMPLETE)
-                is RecoveryResult.Review -> CancelResult(CancelOutcome.CANCEL_REVIEW, reviewReason = rec.reason, detail = rec.detail)
-                is RecoveryResult.Resume -> CancelResult(CancelOutcome.CANCEL_REVIEW, detail = "unexpected resume from PREPARED")
-            }
-            TransferState.TRANSFER_REVIEW -> CancelResult(CancelOutcome.CANCEL_REVIEW, reviewReason = entry.reviewReason, detail = entry.detail)
-            TransferState.TRANSFER_UNKNOWN -> CancelResult(CancelOutcome.CANCEL_REVIEW, reviewReason = ReviewReason.REVIEW_MISSING_OBJECT)
+    private fun finishCancel(entry: JournalEntry, probe: RecoveryObjectProbe, nowUtcMs: Long): RecoveryResult {
+        val objectId = entry.stagingIdentity
+        if (objectId.isNotEmpty() && probe.stagingExists(objectId) && !probe.deleteStaging(objectId)) {
+            return RecoveryResult.Review(ReviewReason.REVIEW_LOCKED_DESTINATION, "Staging cleanup failed. Retry cancellation.")
         }
+        db.upsert(entry.copy(state = TransferState.TRANSFER_CANCELED, updatedAtUtcMs = nowUtcMs))
+        return RecoveryResult.CompleteCancel("Staging cleanup complete")
+    }
+
+    private fun RecoveryResult.asCancelResult(): CancelResult = when (this) {
+        is RecoveryResult.Committed -> CancelResult(CancelOutcome.CANCEL_ALREADY_COMMITTED, receipt)
+        is RecoveryResult.FinishPublication -> CancelResult(CancelOutcome.CANCEL_ALREADY_COMMITTED, receipt)
+        is RecoveryResult.Canceled -> CancelResult(CancelOutcome.CANCEL_ALREADY_CANCELED)
+        is RecoveryResult.CompleteCancel -> CancelResult(CancelOutcome.CANCEL_COMPLETE)
+        is RecoveryResult.Review -> CancelResult(CancelOutcome.CANCEL_REVIEW, reviewReason = reason, detail = detail)
+        is RecoveryResult.Resume -> error("Cannot resume during cancellation")
     }
 
     private fun reconcilePrepared(
@@ -604,15 +603,11 @@ class Journal(
                 markReview(entry.peerId, entry.transferId, ReviewReason.REVIEW_CONTENT_MISMATCH, "destination content digest mismatch", nowUtcMs)
                 return RecoveryResult.Review(ReviewReason.REVIEW_CONTENT_MISMATCH, "destination content digest mismatch")
             }
-            // Identical bytes, different file identity (same-volume rename preserves object identity).
-            if (actualIdentity != null) {
-                val matchesExpected = (entry.finalObjectIdentity.isNotEmpty() && actualIdentity == entry.finalObjectIdentity) ||
-                    (entry.finalObjectIdentity.isEmpty() && entry.stagingIdentity.isNotEmpty() && actualIdentity == entry.stagingIdentity)
-                val hasExpectedIdentity = entry.finalObjectIdentity.isNotEmpty() || entry.stagingIdentity.isNotEmpty()
-                if (hasExpectedIdentity && !matchesExpected) {
-                    markReview(entry.peerId, entry.transferId, ReviewReason.REVIEW_IDENTITY_MISMATCH, "different object identity at destination", nowUtcMs)
-                    return RecoveryResult.Review(ReviewReason.REVIEW_IDENTITY_MISMATCH, "different object identity at destination")
-                }
+            val expectedIdentity = entry.finalObjectIdentity.ifEmpty { entry.stagingIdentity }
+            if (actualIdentity.isNullOrEmpty() || actualIdentity != expectedIdentity) {
+                val detail = "Cannot confirm the destination object identity"
+                markReview(entry.peerId, entry.transferId, ReviewReason.REVIEW_IDENTITY_MISMATCH, detail, nowUtcMs)
+                return RecoveryResult.Review(ReviewReason.REVIEW_IDENTITY_MISMATCH, detail)
             }
 
             // Verified matching renamed object -> commit DB row and return Receipt (NO blind resend!).
@@ -621,7 +616,7 @@ class Journal(
                 transferId = entry.transferId,
                 finalFileSha256 = actualSha,
                 totalBytes = actualSize,
-                finalObjectIdentity = actualIdentity ?: entry.finalPath,
+                finalObjectIdentity = actualIdentity,
                 nowUtcMs = nowUtcMs,
             )
             return RecoveryResult.FinishPublication(receipt)

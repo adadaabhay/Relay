@@ -38,12 +38,12 @@ class Receiver(
 
     private var bufferedChunksSinceFlush: Int = 0
     private var bufferedBytesSinceFlush: ULong = 0uL
-    private var nextExpectedChunkIndex: ULong =
-        if (offer.chunkBytes == 0u) 0uL else initialDurableOffset / offer.chunkBytes.toULong()
+    private var nextExpectedChunkIndex: ULong = requireNotNull(ChunkMath.resumeChunkIndex(offer, initialDurableOffset)) {
+        "initialDurableOffset must be a chunk boundary or EOF: $initialDurableOffset"
+    }
     private var streamDiscardedForRetry: Boolean = false
-    private val verifiedChunkDigests = ArrayList<ByteArray>()
 
-    private val raf = RandomAccessFile(handle.stagingFile, "rw")
+    private val raf: RandomAccessFile
 
     init {
         require(agreedWindowChunks in 1..BridgeConstants.MAX_WINDOW_CHUNKS) {
@@ -52,8 +52,18 @@ class Receiver(
         require(agreedWindowBytes in offer.chunkBytes.toULong()..BridgeConstants.MAX_WINDOW_BYTES.toULong()) {
             "agreedWindowBytes out of bounds: $agreedWindowBytes"
         }
-        if (initialDurableOffset > 0uL) {
-            raf.setLength(initialDurableOffset.toLong())
+        require(handle.stagingFile.isFile) { "Missing staging file" }
+        raf = RandomAccessFile(handle.stagingFile, "rw")
+        try {
+            val length = raf.length().toULong()
+            require(length >= initialDurableOffset) { "Staging file is shorter than the durable offset" }
+            if (length > initialDurableOffset) {
+                raf.setLength(initialDurableOffset.toLong())
+                raf.fd.sync()
+            }
+        } catch (failure: Exception) {
+            raf.close()
+            throw failure
         }
     }
 
@@ -84,9 +94,10 @@ class Receiver(
             return blockedAck(boundsErr, "chunk bounds validation failed: $boundsErr")
         }
 
-        // Ignore stale chunks arriving after an earlier chunk in the window failed verification.
+        // The retry was already requested. Report the unchanged checkpoint for stale
+        // chunks so one damaged window consumes only one retry.
         if (streamDiscardedForRetry && offsetBytes > durableOffset) {
-            return retryFromDurable("discarding stale chunk after earlier corruption in window")
+            return progressAck()
         }
         if (offsetBytes == durableOffset) {
             streamDiscardedForRetry = false
@@ -112,7 +123,7 @@ class Receiver(
             return if (offer.sourceMode == SourceMode.SOURCE_RESUMABLE) {
                 streamDiscardedForRetry = true
                 bytesWritten = durableOffset
-                nextExpectedChunkIndex = durableOffset / offer.chunkBytes.toULong()
+                nextExpectedChunkIndex = requireNotNull(ChunkMath.resumeChunkIndex(offer, durableOffset))
                 bufferedChunksSinceFlush = 0
                 bufferedBytesSinceFlush = 0uL
                 raf.setLength(durableOffset.toLong())
@@ -129,14 +140,12 @@ class Receiver(
         nextExpectedChunkIndex = chunkIndex + 1uL
         bufferedChunksSinceFlush += 1
         bufferedBytesSinceFlush += data.size.toULong()
-        verifiedChunkDigests.add(actualDigest)
 
-        return ChunkAck(
-            transferId = offer.transferId,
-            status = AckStatus.ACK_PROGRESS,
-            bytesWritten = bytesWritten,
-            durableOffset = durableOffset,
-        )
+        val nextLength = minOf(offer.chunkBytes.toULong(), offer.totalBytes - bytesWritten)
+        if (bufferedChunksSinceFlush == agreedWindowChunks || bufferedBytesSinceFlush + nextLength > agreedWindowBytes) {
+            return flushAndCheckpoint(System.currentTimeMillis())
+        }
+        return progressAck()
     }
 
     /**
@@ -147,17 +156,19 @@ class Receiver(
      */
     fun flushAndCheckpoint(nowUtcMs: Long): ChunkAck {
         raf.fd.sync()
+        journal.advanceDurableOffset(peerId, offer.transferId, bytesWritten, nowUtcMs)
         durableOffset = bytesWritten
         bufferedChunksSinceFlush = 0
         bufferedBytesSinceFlush = 0uL
-        journal.advanceDurableOffset(peerId, offer.transferId, durableOffset, nowUtcMs)
-        return ChunkAck(
-            transferId = offer.transferId,
-            status = AckStatus.ACK_PROGRESS,
-            bytesWritten = bytesWritten,
-            durableOffset = durableOffset,
-        )
+        return progressAck()
     }
+
+    private fun progressAck(): ChunkAck = ChunkAck(
+        transferId = offer.transferId,
+        status = AckStatus.ACK_PROGRESS,
+        bytesWritten = bytesWritten,
+        durableOffset = durableOffset,
+    )
 
     /**
      * Pre-publication independent SHA-256 check, PREPARED barrier, consent re-check,
@@ -172,19 +183,15 @@ class Receiver(
         if (finish.transferId != offer.transferId) {
             return FinishOutcome.Rejected(ErrorCode.ERROR_SIZE_CONFLICT, "finish transfer_id mismatch")
         }
-        if (bytesWritten != offer.totalBytes) {
+        if (bytesWritten != offer.totalBytes || nextExpectedChunkIndex != offer.totalChunks) {
             return FinishOutcome.Rejected(
                 ErrorCode.ERROR_SIZE_CONFLICT,
-                "staged bytes $bytesWritten != expected ${offer.totalBytes}",
+                "staged $bytesWritten bytes in $nextExpectedChunkIndex chunks, expected ${offer.totalBytes} in ${offer.totalChunks}",
             )
         }
 
         // Flush staged bytes before full-file independent hash verification.
-        raf.fd.sync()
-        durableOffset = bytesWritten
-        bufferedChunksSinceFlush = 0
-        bufferedBytesSinceFlush = 0uL
-        journal.advanceDurableOffset(peerId, offer.transferId, durableOffset, nowUtcMs)
+        flushAndCheckpoint(nowUtcMs)
 
         // Independent hash over actual staged object on disk (never trust claimed digest alone).
         val stagedSha256 = computeFileSha256(handle.stagingFile)

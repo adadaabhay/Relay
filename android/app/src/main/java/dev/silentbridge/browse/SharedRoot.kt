@@ -5,7 +5,6 @@ import dev.silentbridge.protocol.BrowseEntry
 import dev.silentbridge.protocol.BrowseListResponse
 import dev.silentbridge.protocol.ErrorCode
 import dev.silentbridge.transfer.SourceDescriptor
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
@@ -64,7 +63,6 @@ class SharedRootRegistry(
 ) {
     private val grants = LinkedHashMap<String, BrowseGrant>()
     private val grantItems = HashMap<String, LinkedHashMap<String, SharedItemNode>>()
-    private val rootDirs = HashMap<String, File>()
 
     /**
      * Registers a directory root for browsing after asserting independence from [inboxRootDir].
@@ -80,26 +78,8 @@ class SharedRootRegistry(
         if (!areRootsIndependent(sharedRootDir, inboxRootDir)) {
             return null
         }
-        val grantId = randomHandle("g")
-        val rootItemId = items?.firstOrNull { it.parentId.isEmpty() }?.itemId ?: randomHandle("root")
-        val grant = BrowseGrant(
-            grantId = grantId,
-            peerId = peerId,
-            rootItemId = rootItemId,
-            active = true,
-            expiresAtUtcMs = expiresAtUtcMs,
-            catalogVersion = 1uL,
-        )
-        val map = LinkedHashMap<String, SharedItemNode>()
-        if (items != null) {
-            for (item in items) {
-                map[item.itemId] = item
-            }
-        }
-        grants[grantId] = grant
-        grantItems[grantId] = map
-        rootDirs[grantId] = sharedRootDir
-        return grant
+        val root = items?.firstOrNull { it.parentId.isEmpty() }?.itemId ?: randomHandle("root")
+        return storeGrant(peerId, root, items.orEmpty(), expiresAtUtcMs)
     }
 
     /** Registers a purely synthetic item tree (used for deterministic 10,000-entry unit tests). */
@@ -109,22 +89,12 @@ class SharedRootRegistry(
         rootItemId: String,
         items: List<SharedItemNode>,
         expiresAtUtcMs: Long? = null,
-    ): BrowseGrant {
-        val grantId = randomHandle("g")
-        val grant = BrowseGrant(
-            grantId = grantId,
-            peerId = peerId,
-            rootItemId = rootItemId,
-            active = true,
-            expiresAtUtcMs = expiresAtUtcMs,
-            catalogVersion = 1uL,
-        )
-        val map = LinkedHashMap<String, SharedItemNode>()
-        for (item in items) {
-            map[item.itemId] = item
-        }
-        grants[grantId] = grant
-        grantItems[grantId] = map
+    ): BrowseGrant = storeGrant(peerId, rootItemId, items, expiresAtUtcMs)
+
+    private fun storeGrant(peerId: String, rootItemId: String, items: List<SharedItemNode>, expiresAtUtcMs: Long?): BrowseGrant {
+        val grant = BrowseGrant(randomHandle("g"), peerId, rootItemId, expiresAtUtcMs = expiresAtUtcMs)
+        grants[grant.grantId] = grant
+        grantItems[grant.grantId] = items.associateByTo(LinkedHashMap()) { it.itemId }
         return grant
     }
 
@@ -139,7 +109,7 @@ class SharedRootRegistry(
         cursor: String = "",
         pageSize: Int = BridgeConstants.MAX_BROWSE_PAGE_SIZE,
         phoneSessionActive: Boolean = true,
-        nowUtcMs: Long = 0L,
+        nowUtcMs: Long = System.currentTimeMillis(),
     ): ListResult {
         if (!phoneSessionActive) {
             return ListResult.AccessDenied(ErrorCode.ERROR_EXPIRED, "phone session expired")
@@ -221,7 +191,7 @@ class SharedRootRegistry(
         isPcInitiatedPull: Boolean = false,
         localUserConfirmed: Boolean = false,
         phoneSessionActive: Boolean = true,
-        nowUtcMs: Long = 0L,
+        nowUtcMs: Long = System.currentTimeMillis(),
     ): OpenResult {
         if (!phoneSessionActive) {
             return OpenResult.AccessDenied(ErrorCode.ERROR_EXPIRED, "phone session expired")
@@ -250,7 +220,8 @@ class SharedRootRegistry(
             return OpenResult.AccessDenied(ErrorCode.ERROR_DESTINATION_BLOCKED, "cannot open directory as file")
         }
 
-        val baseOpener = item.openContent ?: { ByteArrayInputStream(ByteArray(0)) }
+        val baseOpener = item.openContent
+            ?: return OpenResult.AccessDenied(ErrorCode.ERROR_GRANT_DENIED, "item has no readable source")
         val guardedSource = SourceDescriptor(
             displayName = item.name,
             sizeBytes = item.sizeBytes,
@@ -288,7 +259,6 @@ class SharedRootRegistry(
         val grant = grants[grantId] ?: return
         grants[grantId] = grant.copy(active = false)
         grantItems.remove(grantId)
-        rootDirs.remove(grantId)
     }
 
     @Synchronized
@@ -300,7 +270,10 @@ class SharedRootRegistry(
     }
 
     @Synchronized
-    fun isGrantActive(grantId: String): Boolean = grants[grantId]?.active == true
+    fun isGrantActive(grantId: String): Boolean {
+        val grant = grants[grantId] ?: return false
+        return grant.active && (grant.expiresAtUtcMs == null || System.currentTimeMillis() < grant.expiresAtUtcMs)
+    }
 
     private fun randomHandle(prefix: String): String {
         val bytes = ByteArray(8)

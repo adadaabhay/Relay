@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Dry-run-first uninstall cleanup planner for SilentBridge Windows (Gate G7).
+  Dry-run-first uninstall cleanup planner for Relay Windows (Gate G7).
   Lists (and only with -Execute removes) app-owned startup entries, shortcuts,
   app-owned firewall rule names, trust store, and temporary staging files.
   ALWAYS preserves user-published inbox files.
@@ -22,7 +22,7 @@ $targets = @(
     @{ Kind = "TempCache";  Path = (Join-Path $AppDataRoot "tmp") }
 )
 
-Write-Output "=== SilentBridge Uninstall Cleanup Plan (Execute=$($Execute.IsPresent)) ==="
+Write-Output "=== Relay Uninstall Cleanup Plan (Execute=$($Execute.IsPresent)) ==="
 if (-not [string]::IsNullOrWhiteSpace($PublishedInboxPath)) {
     Write-Output "PRESERVE (user-published files): $PublishedInboxPath"
 }

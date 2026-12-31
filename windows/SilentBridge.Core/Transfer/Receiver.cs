@@ -24,7 +24,6 @@ public sealed class Receiver : IDisposable
     private readonly uint _maxWindowBytes;
     private readonly uint _maxWindowChunks;
     private readonly FileStream _stream;
-    private readonly List<byte[]> _verifiedChunkDigests = [];
     private readonly Action<ulong>? _persistDurableOffset;
 
     private ulong _bytesWritten;
@@ -62,20 +61,30 @@ public sealed class Receiver : IDisposable
         _maxWindowChunks = Math.Min(maxWindowChunks, BridgeConstants.MaxWindowChunks);
         _persistDurableOffset = persistDurableOffset;
 
-        _stream = new FileStream(staging.StagingPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        _nextChunkIndex = ChunkMath.ResumeChunkIndex(offer.TotalBytes, offer.ChunkBytes, initialDurableOffset)
+            ?? throw new ArgumentOutOfRangeException(nameof(initialDurableOffset), initialDurableOffset,
+                "Resume offset must be a chunk boundary or end of file.");
         _durableOffset = initialDurableOffset;
         _bytesWritten = initialDurableOffset;
-        _nextChunkIndex = offer.ChunkBytes == 0 || initialDurableOffset == 0
-            ? 0
-            : initialDurableOffset / offer.ChunkBytes;
-
-        if ((ulong)_stream.Length > initialDurableOffset)
+        _stream = new FileStream(staging.StagingPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        try
         {
-            _stream.SetLength(checked((long)initialDurableOffset));
-            _stream.Flush(flushToDisk: true);
+            if ((ulong)_stream.Length < initialDurableOffset)
+            {
+                throw new InvalidDataException("Staging file is shorter than the durable offset.");
+            }
+            if ((ulong)_stream.Length > initialDurableOffset)
+            {
+                _stream.SetLength(checked((long)initialDurableOffset));
+                _stream.Flush(flushToDisk: true);
+            }
+            _stream.Seek(checked((long)initialDurableOffset), SeekOrigin.Begin);
         }
-
-        _stream.Seek(checked((long)initialDurableOffset), SeekOrigin.Begin);
+        catch
+        {
+            _stream.Dispose();
+            throw;
+        }
         _lastPayloadProgressUtcMs = nowUtcMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     }
 
@@ -138,11 +147,13 @@ public sealed class Receiver : IDisposable
         _nextChunkIndex++;
         _uncommittedChunks++;
         _uncommittedBytes += (uint)data.Length;
-        _verifiedChunkDigests.Add(actualHash);
         _lastPayloadProgressUtcMs = nowUtcMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         bool isFinalChunk = _nextChunkIndex == _offer.TotalChunks;
-        bool windowFull = _uncommittedChunks >= _maxWindowChunks || _uncommittedBytes >= _maxWindowBytes;
+        // A byte window need not be a multiple of the chunk size. Checkpoint before
+        // the sender would have to wait for room to send the next chunk.
+        ulong nextLength = Math.Min(_offer.ChunkBytes, _offer.TotalBytes - _bytesWritten);
+        bool windowFull = _uncommittedChunks >= _maxWindowChunks || _uncommittedBytes + nextLength > _maxWindowBytes;
         if (flushNow || windowFull || isFinalChunk)
         {
             FlushCheckpoint();
@@ -232,54 +243,42 @@ public sealed class Receiver : IDisposable
         uint chunkBytes,
         ReadOnlySpan<byte> expectedChunkDigests)
     {
-        if (durableOffset == 0)
-        {
-            return File.Exists(stagingPath);
-        }
+        if (!File.Exists(stagingPath) || chunkBytes is 0 or > BridgeConstants.DefaultChunkBytes)
+            return false;
+        if (durableOffset == 0) return true;
 
-        if (!File.Exists(stagingPath))
+        int index = 0;
+        try
+        {
+            foreach (var hash in HashChunks(stagingPath, 0, durableOffset, chunkBytes))
+            {
+                if (expectedChunkDigests.Length - index < hash.Length ||
+                    !CryptographicOperations.FixedTimeEquals(hash, expectedChunkDigests.Slice(index, hash.Length)))
+                    return false;
+                index += hash.Length;
+            }
+        }
+        catch (EndOfStreamException)
         {
             return false;
         }
-
-        using var fs = new FileStream(stagingPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if ((ulong)fs.Length < durableOffset)
-        {
-            return false;
-        }
-
-        ulong remaining = durableOffset;
-        ulong chunkIdx = 0;
-        byte[] buf = new byte[Math.Min(chunkBytes, durableOffset)];
-
-        while (remaining > 0)
-        {
-            int take = (int)Math.Min(chunkBytes, remaining);
-            int readTotal = 0;
-            while (readTotal < take)
-            {
-                int n = fs.Read(buf, readTotal, take - readTotal);
-                if (n == 0) return false;
-                readTotal += n;
-            }
-
-            int digestOff = checked((int)(chunkIdx * BridgeConstants.DigestBytes));
-            if (digestOff + BridgeConstants.DigestBytes > expectedChunkDigests.Length)
-            {
-                return false;
-            }
-
-            byte[] actual = SHA256.HashData(buf.AsSpan(0, take));
-            if (!CryptographicOperations.FixedTimeEquals(actual, expectedChunkDigests.Slice(digestOff, BridgeConstants.DigestBytes)))
-            {
-                return false;
-            }
-
-            remaining -= (ulong)take;
-            chunkIdx++;
-        }
-
         return true;
+    }
+
+    internal static IEnumerable<byte[]> HashChunks(string path, ulong start, ulong end, uint chunkBytes)
+    {
+        if (start == end) yield break;
+        ArgumentOutOfRangeException.ThrowIfZero(chunkBytes);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        file.Position = checked((long)start);
+        byte[] buffer = new byte[Math.Min(chunkBytes, end - start)];
+        for (ulong offset = start; offset < end;)
+        {
+            int length = (int)Math.Min(chunkBytes, end - offset);
+            file.ReadExactly(buffer, 0, length);
+            yield return SHA256.HashData(buffer.AsSpan(0, length));
+            offset += (uint)length;
+        }
     }
 
     private AcceptChunkResult DiscardWindowAndRetryFrom(ErrorCode code, string detail)
@@ -290,7 +289,8 @@ public sealed class Receiver : IDisposable
         _stream.Seek(checked((long)_durableOffset), SeekOrigin.Begin);
 
         _bytesWritten = _durableOffset;
-        _nextChunkIndex = _offer.ChunkBytes == 0 || _durableOffset == 0 ? 0 : _durableOffset / _offer.ChunkBytes;
+        _nextChunkIndex = ChunkMath.ResumeChunkIndex(_offer.TotalBytes, _offer.ChunkBytes, _durableOffset)
+            ?? throw new InvalidDataException("Invalid durable offset during retry.");
         _uncommittedChunks = 0;
         _uncommittedBytes = 0;
 

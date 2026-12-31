@@ -256,6 +256,7 @@ class RecoveryVectorTest {
         for (i in 1..total) {
             val txId = "tx-%04d".format(i)
             journal.recordStaging(owner, txId, sha, "s-$i", "/inbox/$txId.bin", 0uL, i.toLong())
+            journal.markPrepared(owner, txId, "s-$i", "/inbox/$txId.bin", 0uL, sha, i.toLong())
             journal.markCommitted(owner, txId, sha, 0uL, "f-$i", i.toLong())
         }
 
@@ -380,12 +381,18 @@ class RecoveryVectorTest {
             val journal = Journal(InMemoryJournalDatabase())
             val handle = (Inbox.reserve(offer, DestinationTarget(root, freeSpaceBytes = 1_000_000_000uL)) as ReserveResult.Reserved).handle
             journal.recordStaging("p1", offer.transferId, offer.manifestSha256, handle.objectIdentity, handle.finalFile.absolutePath, totalBytes, 1L)
+            handle.stagingFile.writeBytes(ByteArray(durableBefore.toInt()) { 0x42 })
             journal.advanceDurableOffset("p1", offer.transferId, durableBefore, 2L)
 
             val rx = Receiver("p1", offer, handle, journal, initialDurableOffset = durableBefore)
             val chunkData = ByteArray(chunkBytes.toInt()) { 0x42 }
             val goodDigest = MessageDigest.getInstance("SHA-256").digest(chunkData)
             val badChunk = chunkData.copyOf().also { it[0] = 0x43 }
+            val tx = Sender("p1", offer, Journal(InMemoryJournalDatabase()), { _, _ -> chunkData },
+                startOffsetBytes = durableBefore)
+            val sent = List((wv["window_chunks"] as Long).toInt()) {
+                (tx.nextStep(goodDigest, 3L) as SenderStep.SendChunk).chunk
+            }
 
             val ack = rx.acceptChunk(
                 transferId = offer.transferId,
@@ -396,6 +403,18 @@ class RecoveryVectorTest {
             )
             assertEquals(wv["expected_ack_status"], ack.status.name)
             assertEquals((wv["expected_retry_from_offset"] as Long).toULong(), ack.retryFromOffset)
+            assertEquals(null, tx.onAck(ack, 4L))
+            for (stale in sent.drop(1)) {
+                val response = rx.acceptChunk(stale.transferId, stale.chunkIndex, stale.offsetBytes, stale.data, stale.chunkSha256)
+                assertEquals(null, tx.onAck(response, 5L))
+                assertEquals(durableBefore, response.bytesWritten)
+                assertEquals(durableBefore, response.durableOffset)
+            }
+            val retry = (tx.nextStep(goodDigest, 6L) as SenderStep.SendChunk).chunk
+            assertEquals(durableBefore, retry.offsetBytes)
+            val progress = rx.acceptChunk(retry.transferId, retry.chunkIndex, retry.offsetBytes, retry.data, retry.chunkSha256)
+            assertEquals(AckStatus.ACK_PROGRESS, progress.status)
+            assertEquals(durableBefore + chunkBytes, progress.bytesWritten)
             assertFalse(handle.finalFile.exists())
             rx.close()
         } finally {

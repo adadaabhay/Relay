@@ -1,11 +1,26 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
 
 namespace SilentBridge.Probe;
 
 internal static class Program
 {
     public static async Task<int> Main(string[] args)
+    {
+        try
+        {
+            return await RunAsync(args);
+        }
+        catch (Exception error) when (error is AuthenticationException or IOException or SocketException)
+        {
+            Console.Error.WriteLine($"[FAIL] {error.GetType().Name}: {error.GetBaseException().Message}");
+            return 2;
+        }
+    }
+
+    private static async Task<int> RunAsync(string[] args)
     {
         if (args.Length == 0)
             return await RunInteractiveAsync();
@@ -25,7 +40,7 @@ internal static class Program
 
     private static int PrintHelp()
     {
-        Console.WriteLine("SilentBridge G0 PC Probe (disposable lab tool)");
+        Console.WriteLine("Relay G0 PC Probe (disposable lab tool)");
         Console.WriteLine("Usage:");
         Console.WriteLine("  Bridge.Probe                                        Interactive menu (Send / Accept / Verify / Storage / SelfTest / Stop)");
         Console.WriteLine("  Bridge.Probe --self-test [--bytes N] [--temp-dir P] [--keep-temp]");
@@ -57,7 +72,7 @@ internal static class Program
 
     private static async Task<int> RunInteractiveAsync()
     {
-        Console.WriteLine("=== SilentBridge G0 Windows Lab Probe ===");
+        Console.WriteLine("=== Relay G0 Windows Lab Probe ===");
         Console.WriteLine("Actions: [1] Accept (TLS)  [2] Send (TLS)  [3] Verify  [4] Storage (1 GiB)  [5] Self-Test  [6] Stop/Exit");
         Console.Write("Select action: ");
         string? choice = Console.ReadLine()?.Trim();
@@ -169,7 +184,7 @@ internal static class Program
         bool allPassed = true;
         try
         {
-            Console.WriteLine("=== SilentBridge G0 PC Probe Self-Test ===");
+            Console.WriteLine("=== Relay G0 PC Probe Self-Test ===");
             Console.WriteLine($"Runtime  : {RuntimeInformation.FrameworkDescription}");
             Console.WriteLine($"Temp Root: {tempRoot} (outside repo)");
 

@@ -4,10 +4,12 @@ import dev.silentbridge.protocol.AckStatus
 import dev.silentbridge.protocol.BridgeConstants
 import dev.silentbridge.protocol.Cancel
 import dev.silentbridge.protocol.CancelOutcome
+import dev.silentbridge.protocol.ChunkAck
 import dev.silentbridge.protocol.ChunkMath
 import dev.silentbridge.protocol.ErrorCode
 import dev.silentbridge.protocol.Finish
 import dev.silentbridge.protocol.Offer
+import dev.silentbridge.protocol.Receipt
 import dev.silentbridge.protocol.ReviewReason
 import dev.silentbridge.protocol.SourceMode
 import dev.silentbridge.protocol.TransferState
@@ -15,6 +17,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -250,6 +253,8 @@ class TransferTest {
                     is SenderStep.SendFinish -> {
                         val out = receiver.acceptFinish(s.finish, consentActive = true, nowUtcMs = 202L)
                         assertTrue("expected Committed, got $out", out is FinishOutcome.Committed)
+                        assertEquals(SenderStep.WaitForAck, sender.nextStep(fullSha, 203L))
+                        assertEquals(SenderStep.Complete, sender.onReceipt((out as FinishOutcome.Committed).receipt))
                         assertArrayEquals(fullSha, Receiver.computeFileSha256(handle.finalFile))
                         break
                     }
@@ -257,6 +262,129 @@ class TransferTest {
                 }
             }
             receiver.close()
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun checkpointOpensSpaceForNextChunkWhenByteLimitIsNotAligned() {
+        val root = Files.createTempDirectory("sb-byte-window").toFile()
+        try {
+            val data = ByteArray(2171) { (it % 251).toByte() }
+            val hash = sha256(data)
+            val offer = Offer("tx-window", "window.bin", 2171uL, 1024u, 3uL, hash, hash, SourceMode.SOURCE_RESUMABLE)
+            val journal = Journal(InMemoryJournalDatabase())
+            val handle = (Inbox.reserve(offer, DestinationTarget(root, freeSpaceBytes = 100_000_000uL)) as ReserveResult.Reserved).handle
+            journal.recordStaging("peer", offer.transferId, hash, handle.objectIdentity, handle.finalFile.absolutePath, offer.totalBytes, 1L)
+            val receiver = Receiver("peer", offer, handle, journal, agreedWindowChunks = 3, agreedWindowBytes = 1536uL)
+            try {
+                val bytes = data.copyOf(1024)
+                val ack = receiver.acceptChunk(offer.transferId, 0uL, 0uL, bytes, sha256(bytes))
+                assertEquals(1024uL, ack.durableOffset)
+            } finally {
+                receiver.close()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resumeAtPartialOrExactEofFinishesWithoutReadingAnotherChunk() {
+        val root = Files.createTempDirectory("sb-eof-resume-test").toFile()
+        try {
+            for (size in listOf(230, 2048, 2171)) {
+                val data = ByteArray(size) { (it % 251).toByte() }
+                val fullSha = sha256(data)
+                val plan = ChunkMath.plan(size.toULong(), 1024u)
+                val offer = Offer(
+                    transferId = "tx-eof-$size",
+                    displayName = "eof-$size.bin",
+                    totalBytes = plan.totalBytes,
+                    chunkBytes = plan.chunkBytes,
+                    totalChunks = plan.totalChunks,
+                    manifestSha256 = fullSha,
+                    expectedFileSha256 = fullSha,
+                    sourceMode = SourceMode.SOURCE_RESUMABLE,
+                )
+                val journal = Journal(InMemoryJournalDatabase())
+                val handle = (Inbox.reserve(offer, DestinationTarget(root, freeSpaceBytes = 100_000_000uL)) as ReserveResult.Reserved).handle
+                handle.stagingFile.writeBytes(data)
+                journal.recordStaging("peer", offer.transferId, fullSha, handle.objectIdentity, handle.finalFile.absolutePath, offer.totalBytes, 1L)
+                journal.advanceDurableOffset("peer", offer.transferId, offer.totalBytes, 2L)
+                val sender = Sender("peer", offer, journal, { _, _ -> error("must not reread at EOF") }, startOffsetBytes = offer.totalBytes)
+                val receiver = Receiver("peer", offer, handle, journal, initialDurableOffset = offer.totalBytes)
+                try {
+                    val step = sender.nextStep(fullSha, 3L) as SenderStep.SendFinish
+                    assertEquals(offer.totalChunks, step.finish.totalChunks)
+                    val committed = receiver.acceptFinish(step.finish, consentActive = true, nowUtcMs = 4L) as FinishOutcome.Committed
+                    assertEquals(SenderStep.WaitForAck, sender.nextStep(fullSha, 5L))
+                    assertEquals(SenderStep.Complete, sender.onReceipt(committed.receipt))
+                    assertArrayEquals(data, handle.finalFile.readBytes())
+                } finally {
+                    receiver.close()
+                }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resumeAcceptsChunkBoundariesAndRejectsInvalidOffsets() {
+        val root = Files.createTempDirectory("sb-offset-resume-test").toFile()
+        try {
+            val data = ByteArray(2171) { (it % 251).toByte() }
+            val fullSha = sha256(data)
+            val offer = Offer("tx-offset", "offset.bin", 2171uL, 1024u, 3uL, fullSha, fullSha, SourceMode.SOURCE_RESUMABLE)
+            val journal = Journal(InMemoryJournalDatabase())
+            val handle = (Inbox.reserve(offer, DestinationTarget(root, freeSpaceBytes = 100_000_000uL)) as ReserveResult.Reserved).handle
+            handle.stagingFile.writeBytes(data)
+            journal.recordStaging("peer", offer.transferId, fullSha, handle.objectIdentity, handle.finalFile.absolutePath, offer.totalBytes, 1L)
+            val duplicate = Inbox.reserve(offer, DestinationTarget(root, freeSpaceBytes = 100_000_000uL))
+            assertTrue(duplicate is ReserveResult.Blocked)
+            assertArrayEquals(data, handle.stagingFile.readBytes())
+            val readSource = { offset: ULong, length: Int -> data.copyOfRange(offset.toInt(), offset.toInt() + length) }
+            val sender = Sender("peer", offer, journal, readSource, startOffsetBytes = 1024uL)
+            val unsent = ChunkAck(offer.transferId, AckStatus.ACK_PROGRESS, 2048uL, 2048uL)
+            assertEquals(ErrorCode.ERROR_INVALID_OFFSET, (sender.onAck(unsent, 2L) as SenderStep.Failed).errorCode)
+            val skip = unsent.copy(status = AckStatus.ACK_RETRY_FROM, retryFromOffset = 2048uL)
+            assertEquals(ErrorCode.ERROR_INVALID_OFFSET, (sender.onAck(skip, 2L) as SenderStep.Failed).errorCode)
+            for (offset in listOf(1uL, 1025uL, 2172uL, 3072uL)) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    Sender("peer", offer, journal, readSource, startOffsetBytes = offset)
+                }
+                assertThrows(IllegalArgumentException::class.java) {
+                    Receiver("peer", offer, handle, journal, initialDurableOffset = offset)
+                }
+                val failure = sender.onAck(ChunkAck(offer.transferId, AckStatus.ACK_RETRY_FROM, retryFromOffset = offset), 2L)
+                assertEquals(ErrorCode.ERROR_INVALID_OFFSET, (failure as SenderStep.Failed).errorCode)
+                assertArrayEquals(data, handle.stagingFile.readBytes())
+            }
+            handle.stagingFile.writeBytes(data.copyOf(1024))
+            assertThrows(IllegalArgumentException::class.java) {
+                Receiver("peer", offer, handle, journal, initialDurableOffset = offer.totalBytes)
+            }
+            assertEquals(1024L, handle.stagingFile.length())
+            val receiver = Receiver("peer", offer, handle, journal, initialDurableOffset = 1024uL)
+            try {
+                val step = sender.nextStep(fullSha, 3L) as SenderStep.SendChunk
+                assertEquals(1uL, step.chunk.chunkIndex)
+                assertEquals(1024uL, step.chunk.offsetBytes)
+                val ack = receiver.acceptChunk(offer.transferId, step.chunk.chunkIndex, step.chunk.offsetBytes, step.chunk.data, step.chunk.chunkSha256)
+                assertEquals(AckStatus.ACK_PROGRESS, ack.status)
+                val finalChunk = sender.nextStep(fullSha, 4L) as SenderStep.SendChunk
+                val finalAck = receiver.acceptChunk(offer.transferId, finalChunk.chunk.chunkIndex, finalChunk.chunk.offsetBytes, finalChunk.chunk.data, finalChunk.chunk.chunkSha256)
+                assertEquals(AckStatus.ACK_PROGRESS, finalAck.status)
+                val checkpoint = receiver.flushAndCheckpoint(5L)
+                val retry = sender.onAck(ChunkAck(offer.transferId, AckStatus.ACK_RETRY_FROM, retryFromOffset = checkpoint.durableOffset), 6L)
+                assertEquals(null, retry)
+                val finish = sender.nextStep(fullSha, 7L) as SenderStep.SendFinish
+                assertTrue(receiver.acceptFinish(finish.finish, consentActive = true, nowUtcMs = 8L) is FinishOutcome.Committed)
+            } finally {
+                receiver.close()
+            }
         } finally {
             root.deleteRecursively()
         }
@@ -280,11 +408,70 @@ class TransferTest {
             val out = receiver.acceptFinish((step as SenderStep.SendFinish).finish, consentActive = true, nowUtcMs = 3L)
             receiver.close()
             assertTrue(out is FinishOutcome.Committed)
+            assertEquals(SenderStep.WaitForAck, sender.nextStep(emptySha, 4L))
+            assertEquals(SenderStep.Complete, sender.onReceipt((out as FinishOutcome.Committed).receipt))
             assertEquals(0L, handle.finalFile.length())
             assertArrayEquals(emptySha, Receiver.computeFileSha256(handle.finalFile))
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun receiptMustMatchSentFinishAndDuplicateAcksCannotExtendDeadline() {
+        val data = byteArrayOf(4, 5, 6)
+        val hash = sha256(data)
+        val offer = Offer("tx", "small.bin", 3uL, 1024u, 1uL, hash, hash, SourceMode.SOURCE_RESUMABLE)
+        val sender = Sender("peer", offer, Journal(InMemoryJournalDatabase()), { _, _ -> data })
+        val valid = Receipt("tx", hash, 3uL, 5uL)
+        assertTrue(sender.onReceipt(valid) is SenderStep.Failed)
+        assertTrue(sender.nextStep(hash, 1L) is SenderStep.SendChunk)
+        val finish = sender.nextStep(hash, 2L) as SenderStep.SendFinish
+        finish.finish.finalFileSha256.fill(0)
+        for (wrong in listOf(valid.copy(transferId = "other"), valid.copy(totalBytes = 2uL),
+            valid.copy(finalFileSha256 = ByteArray(31)), valid.copy(finalFileSha256 = ByteArray(32)))) {
+            assertTrue(sender.onReceipt(wrong) is SenderStep.Failed)
+        }
+        val ack = ChunkAck("tx", AckStatus.ACK_PROGRESS, 3uL, 3uL)
+        assertEquals(null, sender.onAck(ack, 10L))
+        assertEquals(SenderStep.WaitForAck, sender.nextStep(hash, 11L))
+        val deadline = 10L + BridgeConstants.STALLED_STREAM_TIMEOUT_SECONDS * 1000L
+        assertEquals(null, sender.onAck(ack, deadline - 1))
+        val stalled = sender.nextStep(hash, deadline) as SenderStep.Failed
+        assertEquals(ErrorCode.ERROR_STALLED_TIMEOUT, stalled.errorCode)
+    }
+
+    @Test
+    fun repeatedOfferCannotResetProgressOrReviveCancellation() {
+        val journal = Journal(InMemoryJournalDatabase())
+        val hash = sha256(byteArrayOf(1, 2))
+        fun stage(peer: String) = journal.recordStaging(peer, "tx", hash, "staging", "final", 2uL, 1L)
+        stage("peer")
+        journal.advanceDurableOffset("peer", "tx", 1uL, 2L)
+        assertEquals(1uL, stage("peer").durableOffset)
+        assertThrows(IllegalStateException::class.java) { stage("other") }
+        val probe = FakeProbe()
+        assertEquals(CancelOutcome.CANCEL_COMPLETE, journal.requestCancel("peer", "tx", probe, true, 3L).outcome)
+        assertThrows(IllegalStateException::class.java) { stage("peer") }
+        assertThrows(IllegalStateException::class.java) { journal.advanceDurableOffset("peer", "tx", 2uL, 4L) }
+        assertThrows(IllegalStateException::class.java) { journal.markPrepared("peer", "tx", "staging", "final", 2uL, hash, 5L) }
+        assertThrows(IllegalStateException::class.java) { journal.markCommitted("peer", "tx", hash, 2uL, "final", 6L) }
+        assertEquals(RecoveryResult.Canceled, journal.recover("peer", "tx", hash, probe, true, 7L))
+    }
+
+    @Test
+    fun cancellationWaitsForSuccessfulCleanup() {
+        val journal = Journal(InMemoryJournalDatabase())
+        val hash = BridgeConstants.EMPTY_SHA256_BYTES
+        journal.recordStaging("peer", "tx", hash, "staging", "final", 0uL, 1L)
+        val storage = FakeProbe()
+        val busy = object : RecoveryObjectProbe by storage {
+            override fun deleteStaging(stagingIdentity: String) = false
+        }
+        assertEquals(CancelOutcome.CANCEL_REVIEW, journal.requestCancel("peer", "tx", busy, true, 2L).outcome)
+        assertTrue(journal.recover("peer", "tx", hash, busy, true, 3L) is RecoveryResult.Review)
+        assertTrue(journal.recover("peer", "tx", hash, storage, true, 4L) is RecoveryResult.CompleteCancel)
+        assertFalse(storage.stagingPresent)
     }
 
     @Test
@@ -348,6 +535,7 @@ class TransferTest {
         for (i in 1..501) {
             val id = "ev-$i"
             evictJournal.recordStaging("p-ev", id, sha, "s-$i", "/inbox/$i.bin", 0uL, i.toLong())
+            evictJournal.markPrepared("p-ev", id, "s-$i", "/inbox/$i.bin", 0uL, sha, i.toLong())
             evictJournal.markCommitted("p-ev", id, sha, 0uL, "f-$i", i.toLong())
         }
         val evicted = evictJournal.recover("p-ev", "ev-1", sha, FakeProbe(), true, 999L)

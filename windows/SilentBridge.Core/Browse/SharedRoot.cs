@@ -325,6 +325,15 @@ public sealed class SharedRoot
             return new BrowseOpenResult.AccessDenied(ErrorCode.ErrorGrantDenied, "Item is missing or outside the approved root.");
         }
 
+        bool GrantActive()
+        {
+            lock (_gate)
+            {
+                return TryGetActiveGrantLocked(peerId, grantId, out var current, out _) &&
+                    current.CatalogVersion == grant.CatalogVersion;
+            }
+        }
+
         var src = _provider.OpenFileSource(fullPath);
         if (grant.RequiresLocalConfirmation && !localUserConfirmedPull)
         {
@@ -339,14 +348,8 @@ public sealed class SharedRoot
                 Source: null);
         }
 
-        // Re-check revocation immediately before returning readable source handle.
-        lock (_gate)
-        {
-            if (!TryGetActiveGrantLocked(peerId, grantId, out _, out var deny))
-            {
-                return new BrowseOpenResult.AccessDenied(deny.Code, deny.Detail);
-            }
-        }
+        if (!GrantActive())
+            return new BrowseOpenResult.AccessDenied(ErrorCode.ErrorGrantDenied, "Folder access changed while opening item.");
 
         return new BrowseOpenResult.Opened(
             new BrowseOpenResponse(
@@ -355,7 +358,54 @@ public sealed class SharedRoot
                 Allowed: true,
                 RequiresLocalConfirmation: false,
                 SizeBytes: src.KnownSizeBytes ?? 0),
-            Source: src);
+            Source: new GrantedSource(src, GrantActive));
+    }
+
+    private sealed class GrantedSource(ISourceDescriptor source, Func<bool> active) : ISourceDescriptor
+    {
+        public string DisplayName => source.DisplayName;
+        public string MimeTypeHint => source.MimeTypeHint;
+        public bool IsReadable => !IsGrantExpired && source.IsReadable;
+        public bool IsSeekable => source.IsSeekable;
+        public bool HasKnownSize => source.HasKnownSize;
+        public bool IsCloudPlaceholder => source.IsCloudPlaceholder;
+        public bool IsGrantExpired => !active() || source.IsGrantExpired;
+        public ulong? KnownSizeBytes => source.KnownSizeBytes;
+
+        private void RequireAccess()
+        {
+            if (IsGrantExpired) throw new UnauthorizedAccessException("Shared folder access expired or was revoked.");
+        }
+
+        public Stream OpenReadStream()
+        {
+            RequireAccess();
+            return new GrantedStream(source.OpenReadStream(), RequireAccess);
+        }
+    }
+
+    private sealed class GrantedStream(Stream inner, Action requireAccess) : Stream
+    {
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            requireAccess();
+            return inner.Read(buffer);
+        }
+        public override void Flush() => inner.Flush();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     private bool TryGetActiveGrantLocked(string peerId, string grantId, out SharedGrant grant, out (ErrorCode Code, string Detail) deny)

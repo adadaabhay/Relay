@@ -137,7 +137,7 @@ public static class SendTo
             ? "No readable files to queue."
             : isPeerOnline
                 ? $"{offerIds.Count} item(s) ready to send."
-                : $"{offerIds.Count} item(s) queued — waiting for peer to open SilentBridge.";
+                : $"{offerIds.Count} item(s) queued — waiting for peer to open Relay.";
 
         return new SendToSubmissionResult(
             preview,

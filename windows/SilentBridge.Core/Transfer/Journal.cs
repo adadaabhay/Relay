@@ -5,78 +5,10 @@ using SilentBridge.Core.Protocol;
 
 namespace SilentBridge.Core.Transfer;
 
-/// <summary>
-/// Canonical SQLite WAL schema (PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL)
-/// for plugging in <c>Microsoft.Data.Sqlite</c> or Win32 <c>winsqlite3</c>.
-/// </summary>
+/// <summary>Version of the persisted journal snapshot.</summary>
 public static class JournalSchema
 {
     public const int CurrentVersion = 1;
-
-    public const string PragmaSql = """
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = FULL;
-        PRAGMA foreign_keys = ON;
-        """;
-
-    public const string CreateTablesSql = """
-        CREATE TABLE IF NOT EXISTS schema_meta (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            schema_version INTEGER NOT NULL,
-            updated_at_utc_ms INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS outbound_transfers (
-            peer_id TEXT NOT NULL,
-            transfer_id TEXT NOT NULL,
-            manifest_sha256_hex TEXT NOT NULL,
-            total_bytes INTEGER NOT NULL,
-            source_ref TEXT NOT NULL,
-            state INTEGER NOT NULL,
-            created_at_utc_ms INTEGER NOT NULL,
-            PRIMARY KEY (peer_id, transfer_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS inbound_transfers (
-            peer_id TEXT NOT NULL,
-            transfer_id TEXT NOT NULL,
-            manifest_sha256_hex TEXT NOT NULL,
-            expected_file_sha256_hex TEXT NOT NULL,
-            display_name TEXT NOT NULL,
-            total_bytes INTEGER NOT NULL,
-            chunk_bytes INTEGER NOT NULL,
-            total_chunks INTEGER NOT NULL,
-            durable_offset INTEGER NOT NULL,
-            state INTEGER NOT NULL,
-            review_reason INTEGER NOT NULL,
-            review_detail TEXT NOT NULL,
-            staging_path TEXT NOT NULL,
-            final_path TEXT NOT NULL,
-            staging_volume_serial INTEGER NOT NULL,
-            staging_file_index_high INTEGER NOT NULL,
-            staging_file_index_low INTEGER NOT NULL,
-            prefix_digests_hex TEXT NOT NULL,
-            committed_seq INTEGER NOT NULL,
-            PRIMARY KEY (peer_id, transfer_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS receipts (
-            peer_id TEXT NOT NULL,
-            transfer_id TEXT NOT NULL,
-            committed_seq INTEGER NOT NULL,
-            final_file_sha256_hex TEXT NOT NULL,
-            total_bytes INTEGER NOT NULL,
-            committed_at_utc_ms INTEGER NOT NULL,
-            PRIMARY KEY (peer_id, transfer_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS evicted_receipts (
-            peer_id TEXT NOT NULL,
-            transfer_id TEXT NOT NULL,
-            evicted_at_utc_ms INTEGER NOT NULL,
-            PRIMARY KEY (peer_id, transfer_id)
-        );
-        """;
 
     /// <summary>
     /// Refuses downgrading across an incompatible journal schema (HANDOFF.md rollback rule).
@@ -322,14 +254,16 @@ public sealed class Journal
         var snap = _db.ReadSnapshot();
         string hex = ToLowerHex(manifestSha256);
 
-        int existingIdx = snap.Outbound.FindIndex(r => r.PeerId == peerId && r.TransferId == transferId);
-        var record = new OutboundTransferRecord(
-            peerId, transferId, hex, totalBytes, sourceRef, TransferState.TransferOffered,
-            _time.GetUtcNow().ToUnixTimeMilliseconds());
-
-        if (existingIdx >= 0) snap.Outbound[existingIdx] = record;
-        else snap.Outbound.Add(record);
-
+        var existing = snap.Outbound.FirstOrDefault(r => r.TransferId == transferId);
+        if (existing is not null)
+        {
+            if (existing.PeerId != peerId || existing.ManifestSha256Hex != hex ||
+                existing.TotalBytes != totalBytes || existing.SourceRef != sourceRef)
+                throw new InvalidOperationException("Transfer ID already belongs to another offer.");
+            return;
+        }
+        snap.Outbound.Add(new OutboundTransferRecord(peerId, transferId, hex, totalBytes, sourceRef,
+            TransferState.TransferOffered, _time.GetUtcNow().ToUnixTimeMilliseconds()));
         _db.WriteSnapshot(snap);
     }
 
@@ -344,11 +278,17 @@ public sealed class Journal
     {
         var snap = _db.ReadSnapshot();
 
-        // Reject reuse of a transfer_id across different peers or conflicting metadata.
-        var anySameId = snap.Inbound.FirstOrDefault(r => r.TransferId == offer.TransferId);
-        if (anySameId is not null && (anySameId.PeerId != peerId || !string.Equals(anySameId.ManifestSha256Hex, ToLowerHex(offer.ManifestSha256), StringComparison.Ordinal)))
+        var existing = snap.Inbound.FirstOrDefault(r => r.TransferId == offer.TransferId);
+        if (existing is not null)
         {
-            throw new InvalidOperationException("Transfer ID conflict across peer or manifest metadata.");
+            if (existing.State != TransferState.TransferStaging || existing.PeerId != peerId ||
+                existing.ManifestSha256Hex != ToLowerHex(offer.ManifestSha256) ||
+                existing.ExpectedFileSha256Hex != ToLowerHex(offer.ExpectedFileSha256) ||
+                existing.TotalBytes != offer.TotalBytes || existing.ChunkBytes != offer.ChunkBytes ||
+                existing.TotalChunks != offer.TotalChunks || existing.FinalPath != staging.FinalPath ||
+                existing.StagingPath != staging.StagingPath || !Inbox.SameObjectIdentity(existing.StagingIdentity, staging.StagingIdentity))
+                throw new InvalidOperationException("Transfer ID has a different state, owner or staged object.");
+            return;
         }
 
         var rec = new InboundTransferRecord(
@@ -368,32 +308,37 @@ public sealed class Journal
             FinalPath: staging.FinalPath,
             StagingIdentity: staging.StagingIdentity);
 
-        int idx = snap.Inbound.FindIndex(r => r.PeerId == peerId && r.TransferId == offer.TransferId);
-        if (idx >= 0) snap.Inbound[idx] = rec;
-        else snap.Inbound.Add(rec);
-
+        snap.Inbound.Add(rec);
         _db.WriteSnapshot(snap);
+    }
+
+    private static int FindInbound(JournalSnapshot snap, string peerId, string transferId, TransferState required)
+    {
+        int idx = snap.Inbound.FindIndex(r => r.PeerId == peerId && r.TransferId == transferId);
+        if (idx < 0) throw new KeyNotFoundException($"No inbound transfer '{transferId}' for peer '{peerId}'.");
+        if (snap.Inbound[idx].State != required)
+            throw new InvalidOperationException($"Transfer {transferId} must be {required}, found {snap.Inbound[idx].State}.");
+        return idx;
     }
 
     /// <summary>Commit order step 4: call ONLY AFTER FileStream.Flush(flushToDisk: true).</summary>
     public void AdvanceDurableOffset(string peerId, string transferId, ulong newDurableOffset, string prefixDigestsHex = "")
     {
         var snap = _db.ReadSnapshot();
-        int idx = snap.Inbound.FindIndex(r => r.PeerId == peerId && r.TransferId == transferId);
-        if (idx < 0)
-        {
-            throw new KeyNotFoundException($"No inbound transfer '{transferId}' for peer '{peerId}'.");
-        }
+        int idx = FindInbound(snap, peerId, transferId, TransferState.TransferStaging);
         var current = snap.Inbound[idx];
-        if (newDurableOffset < current.DurableOffset)
+        if (newDurableOffset < current.DurableOffset ||
+            ChunkMath.ResumeChunkIndex(current.TotalBytes, current.ChunkBytes, newDurableOffset) is null)
         {
-            throw new InvalidOperationException("Durable offset cannot regress.");
+            throw new InvalidOperationException("Durable offset must advance to a chunk boundary or end of file.");
         }
-        snap.Inbound[idx] = current with
+        // Offset-only callers need proof too. Hash only the newly flushed window.
+        if (string.IsNullOrEmpty(prefixDigestsHex))
         {
-            DurableOffset = newDurableOffset,
-            PrefixDigestsHex = string.IsNullOrEmpty(prefixDigestsHex) ? current.PrefixDigestsHex : prefixDigestsHex,
-        };
+            var hashes = Receiver.HashChunks(current.StagingPath, current.DurableOffset, newDurableOffset, current.ChunkBytes);
+            prefixDigestsHex = current.PrefixDigestsHex + string.Concat(hashes.Select(Convert.ToHexString));
+        }
+        snap.Inbound[idx] = current with { DurableOffset = newDurableOffset, PrefixDigestsHex = prefixDigestsHex };
         _db.WriteSnapshot(snap);
     }
 
@@ -401,15 +346,15 @@ public sealed class Journal
     public void RecordPrepared(string peerId, string transferId, byte[] expectedFinalSha256)
     {
         var snap = _db.ReadSnapshot();
-        int idx = snap.Inbound.FindIndex(r => r.PeerId == peerId && r.TransferId == transferId);
-        if (idx < 0)
-        {
-            throw new KeyNotFoundException($"No inbound transfer '{transferId}' for peer '{peerId}'.");
-        }
+        int idx = FindInbound(snap, peerId, transferId, TransferState.TransferStaging);
         var current = snap.Inbound[idx];
+        string hash = ToLowerHex(expectedFinalSha256);
+        if (expectedFinalSha256.Length != BridgeConstants.DigestBytes ||
+            (current.ExpectedFileSha256Hex.Length != 0 && current.ExpectedFileSha256Hex != hash))
+            throw new InvalidOperationException("Prepared digest does not match the offer.");
         snap.Inbound[idx] = current with
         {
-            ExpectedFileSha256Hex = ToLowerHex(expectedFinalSha256),
+            ExpectedFileSha256Hex = hash,
             DurableOffset = current.TotalBytes,
             State = TransferState.TransferPrepared,
         };
@@ -426,24 +371,18 @@ public sealed class Journal
         var existingReceipt = snap.Receipts.FirstOrDefault(r => r.PeerId == peerId && r.TransferId == transferId);
         if (existingReceipt is not null)
         {
+            if (existingReceipt.TotalBytes != totalBytes || existingReceipt.FinalFileSha256Hex != shaHex)
+                throw new InvalidOperationException("Conflicting receipt for committed transfer.");
             return new Receipt(transferId, Convert.FromHexString(existingReceipt.FinalFileSha256Hex), existingReceipt.TotalBytes, existingReceipt.CommittedAtUtcMs, AlreadyCommitted: true);
         }
 
+        int idx = FindInbound(snap, peerId, transferId, TransferState.TransferPrepared);
+        var prepared = snap.Inbound[idx];
+        if (prepared.TotalBytes != totalBytes || prepared.ExpectedFileSha256Hex != shaHex)
+            throw new InvalidOperationException("Receipt does not match the prepared transfer.");
         long seq = snap.NextCommittedSeq;
         snap = snap with { NextCommittedSeq = seq + 1 };
-
-        int idx = snap.Inbound.FindIndex(r => r.PeerId == peerId && r.TransferId == transferId);
-        if (idx >= 0)
-        {
-            snap.Inbound[idx] = snap.Inbound[idx] with
-            {
-                State = TransferState.TransferCommitted,
-                ExpectedFileSha256Hex = shaHex,
-                DurableOffset = totalBytes,
-                CommittedSeq = seq,
-            };
-        }
-
+        snap.Inbound[idx] = prepared with { State = TransferState.TransferCommitted, CommittedSeq = seq };
         snap.Receipts.Add(new StoredReceiptRecord(peerId, transferId, seq, shaHex, totalBytes, ts));
         EnforceReceiptRetention(snap, peerId);
         _db.WriteSnapshot(snap);
@@ -466,29 +405,19 @@ public sealed class Journal
         var snap = _db.ReadSnapshot();
         string evictionKey = MakeKey(peerId, transferId);
 
-        // 1. Check foreign-peer reuse / metadata conflict first (F13).
-        var anyById = snap.Inbound.FirstOrDefault(r => r.TransferId == transferId);
-        if (anyById is not null && !string.Equals(anyById.PeerId, peerId, StringComparison.Ordinal))
-        {
-            return new RecoveryResult.Review(ReviewReason.ReviewMetadataConflict, "Transfer ID belongs to a different peer.");
-        }
+        var rec = snap.Inbound.FirstOrDefault(r => r.TransferId == transferId);
+        if (rec is not null && (rec.PeerId != peerId ||
+            (expectedManifestSha256 is not null && rec.ManifestSha256Hex != ToLowerHex(expectedManifestSha256))))
+            return new RecoveryResult.Review(ReviewReason.ReviewMetadataConflict, "Transfer owner or manifest differs.");
 
-        // 2. Check evicted receipt history (501-eviction test, F13).
         if (snap.EvictedKeys.Contains(evictionKey))
         {
             return new RecoveryResult.Review(ReviewReason.ReviewReceiptEvicted, "Receipt was evicted beyond retention limit.");
         }
 
-        // 3. Check retained receipt for already-committed transfer.
         var storedReceipt = snap.Receipts.FirstOrDefault(r => r.PeerId == peerId && r.TransferId == transferId);
         if (storedReceipt is not null)
         {
-            if (anyById is not null && expectedManifestSha256 is not null &&
-                !string.Equals(anyById.ManifestSha256Hex, ToLowerHex(expectedManifestSha256), StringComparison.Ordinal))
-            {
-                return new RecoveryResult.Review(ReviewReason.ReviewMetadataConflict, "Manifest digest conflicts with committed transfer.");
-            }
-
             return new RecoveryResult.Committed(new Receipt(
                 storedReceipt.TransferId,
                 Convert.FromHexString(storedReceipt.FinalFileSha256Hex),
@@ -497,17 +426,8 @@ public sealed class Journal
                 AlreadyCommitted: true));
         }
 
-        if (anyById is null)
-        {
+        if (rec is null)
             return new RecoveryResult.Review(ReviewReason.ReviewMissingObject, "No journal record found for transfer ID.");
-        }
-
-        var rec = anyById;
-        if (expectedManifestSha256 is not null &&
-            !string.Equals(rec.ManifestSha256Hex, ToLowerHex(expectedManifestSha256), StringComparison.Ordinal))
-        {
-            return new RecoveryResult.Review(ReviewReason.ReviewMetadataConflict, "Manifest digest conflicts with recorded transfer.");
-        }
 
         return rec.State switch
         {
@@ -547,44 +467,20 @@ public sealed class Journal
         }
 
         var snap = _db.ReadSnapshot();
-        var rec = snap.Inbound.FirstOrDefault(r => r.PeerId == peerId && r.TransferId == transferId);
-        if (rec is null)
+        int idx = snap.Inbound.FindIndex(r => r.PeerId == peerId && r.TransferId == transferId);
+        if (idx >= 0 && snap.Inbound[idx].State is TransferState.TransferOffered or TransferState.TransferStaging)
         {
-            var receipt = snap.Receipts.FirstOrDefault(r => r.PeerId == peerId && r.TransferId == transferId);
-            if (receipt is not null)
-            {
-                return new CancelRequestResult(
-                    CancelOutcome.CancelAlreadyCommitted,
-                    new Receipt(receipt.TransferId, Convert.FromHexString(receipt.FinalFileSha256Hex), receipt.TotalBytes, receipt.CommittedAtUtcMs, true));
-            }
-            return new CancelRequestResult(CancelOutcome.CancelAlreadyCanceled);
-        }
-
-        // Before PREPARED: mark CANCELING, delete staging, mark CANCELED (no resurrection).
-        if (rec.State is TransferState.TransferOffered or TransferState.TransferStaging or TransferState.TransferCanceling)
-        {
-            int idx = snap.Inbound.FindIndex(r => r.PeerId == peerId && r.TransferId == transferId);
-            snap.Inbound[idx] = rec with { State = TransferState.TransferCanceling };
+            snap.Inbound[idx] = snap.Inbound[idx] with { State = TransferState.TransferCanceling };
             _db.WriteSnapshot(snap);
-
-            var outcome = CompleteCancelCleanup(_db.ReadSnapshot(), snap.Inbound[idx]);
-            return outcome is RecoveryResult.Canceled
-                ? new CancelRequestResult(CancelOutcome.CancelAlreadyCanceled)
-                : new CancelRequestResult(CancelOutcome.CancelComplete);
         }
 
-        if (rec.State == TransferState.TransferCanceled)
-        {
-            return new CancelRequestResult(CancelOutcome.CancelAlreadyCanceled);
-        }
-
-        // At or after PREPARED: reconcile filesystem + DB and report real outcome (NEVER blindly delete).
         var reconciled = Recover(peerId, transferId, consentStillValid, identityReader: identityReader);
         return reconciled switch
         {
             RecoveryResult.Committed c => new CancelRequestResult(CancelOutcome.CancelAlreadyCommitted, c.Receipt),
             RecoveryResult.FinishPublication fp => new CancelRequestResult(CancelOutcome.CancelAlreadyCommitted, fp.Receipt),
-            RecoveryResult.Canceled or RecoveryResult.CompleteCancel => new CancelRequestResult(CancelOutcome.CancelAlreadyCanceled),
+            RecoveryResult.CompleteCancel => new CancelRequestResult(CancelOutcome.CancelComplete),
+            RecoveryResult.Canceled => new CancelRequestResult(CancelOutcome.CancelAlreadyCanceled),
             RecoveryResult.Review rv => new CancelRequestResult(CancelOutcome.CancelReview, ReviewReason: rv.Reason, StatusDisplay: rv.Detail),
             _ => new CancelRequestResult(CancelOutcome.CancelReview, ReviewReason: ReviewReason.ReviewMissingObject),
         };
@@ -592,13 +488,19 @@ public sealed class Journal
 
     private RecoveryResult CompleteCancelCleanup(JournalSnapshot snap, InboundTransferRecord rec)
     {
-        TryDeleteFileQuietly(rec.StagingPath);
-        int idx = snap.Inbound.FindIndex(r => r.PeerId == rec.PeerId && r.TransferId == rec.TransferId);
-        if (idx >= 0)
+        try
         {
-            snap.Inbound[idx] = rec with { State = TransferState.TransferCanceled };
-            _db.WriteSnapshot(snap);
+            File.Delete(rec.StagingPath);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Leave CANCELING durable so recovery can retry after the file is released.
+            return new RecoveryResult.Review(ReviewReason.ReviewLockedDestination,
+                $"Staging cleanup failed ({ex.HResult:X8}). Retry cancellation.");
+        }
+        int idx = FindInbound(snap, rec.PeerId, rec.TransferId, TransferState.TransferCanceling);
+        snap.Inbound[idx] = rec with { State = TransferState.TransferCanceled };
+        _db.WriteSnapshot(snap);
         return new RecoveryResult.CompleteCancel();
     }
 
@@ -609,23 +511,11 @@ public sealed class Journal
             return MarkReview(snap, rec, ReviewReason.ReviewMissingObject, "Staging file is missing.");
         }
 
-        if (rec.DurableOffset > 0 && !string.IsNullOrEmpty(rec.PrefixDigestsHex))
+        if (rec.DurableOffset > 0 && !Receiver.VerifyPrefixIntegrity(rec.StagingPath, rec.DurableOffset,
+            rec.ChunkBytes, Convert.FromHexString(rec.PrefixDigestsHex)))
         {
-            byte[] digests = Convert.FromHexString(rec.PrefixDigestsHex);
-            if (!Receiver.VerifyPrefixIntegrity(rec.StagingPath, rec.DurableOffset, rec.ChunkBytes, digests))
-            {
-                return MarkReview(snap, rec, ReviewReason.ReviewCorruptPrefix, "Previously verified prefix is corrupted or truncated.");
-            }
+            return MarkReview(snap, rec, ReviewReason.ReviewCorruptPrefix, "Cannot verify the staged prefix.");
         }
-        else if (rec.DurableOffset > 0)
-        {
-            var len = (ulong)new FileInfo(rec.StagingPath).Length;
-            if (len < rec.DurableOffset)
-            {
-                return MarkReview(snap, rec, ReviewReason.ReviewCorruptPrefix, "Staging file shorter than durable offset.");
-            }
-        }
-
         return new RecoveryResult.Resume(rec.DurableOffset);
     }
 
@@ -750,16 +640,4 @@ public sealed class Journal
     private static string MakeKey(string peerId, string transferId) => $"{peerId}\0{transferId}";
 
     private static string ToLowerHex(byte[] bytes) => Convert.ToHexString(bytes).ToLowerInvariant();
-
-    private static void TryDeleteFileQuietly(string path)
-    {
-        try
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-        catch
-        {
-            // Keep cleanup idempotent if file is already gone.
-        }
-    }
 }

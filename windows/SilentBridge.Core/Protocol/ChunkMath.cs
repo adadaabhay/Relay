@@ -61,6 +61,20 @@ public static class ChunkMath
             DigestIndexBytes: digestIndexBytes);
     }
 
+    internal static ulong? ResumeChunkIndex(ulong totalBytes, uint chunkBytes, ulong offset)
+    {
+        if (chunkBytes is 0 or > BridgeConstants.DefaultChunkBytes || offset > totalBytes)
+        {
+            return null;
+        }
+        // The last durable chunk can be shorter than the negotiated chunk size.
+        if (offset == totalBytes)
+        {
+            return ComputeChunkPlan(totalBytes, chunkBytes).TotalChunks;
+        }
+        return offset % chunkBytes == 0 ? offset / chunkBytes : null;
+    }
+
     public static (ulong Offset, uint Length) GetChunkSlice(ulong totalBytes, uint chunkBytes, ulong chunkIndex)
     {
         var plan = ComputeChunkPlan(totalBytes, chunkBytes);

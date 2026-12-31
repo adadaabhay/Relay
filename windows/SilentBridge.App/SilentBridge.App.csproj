@@ -11,7 +11,7 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <RootNamespace>SilentBridge.App</RootNamespace>
-    <AssemblyName>SilentBridge.App</AssemblyName>
+    <AssemblyName>Relay</AssemblyName>
   </PropertyGroup>
 
   <ItemGroup>

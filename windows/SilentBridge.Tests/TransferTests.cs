@@ -186,26 +186,179 @@ public sealed class TransferTests : IDisposable
         Assert.Equal("keep-me", File.ReadAllText(existing));
     }
 
+    [Theory]
+    [InlineData(230)]
+    [InlineData(2048)]
+    [InlineData(2278)]
+    public async Task ResumeAtEnd_ReopensVerifiedFileWithoutResendingData(int size)
+    {
+        string path = Path.Combine(_srcDir, "resume.bin");
+        File.WriteAllBytes(path, GenerateDeterministicBytes(size));
+        var source = new FileSourceDescriptor(path);
+        var manifest = Assert.IsType<SourcePrepareResult.Resumable>(Source.Prepare(source, chunkBytes: 1024)).Manifest;
+        var offer = MakeOffer("tx-end", "resume.bin", manifest);
+        var staging = Assert.IsType<ReserveResult.Reserved>(Inbox.Reserve(offer, MakeTarget())).Handle;
+        using (var initial = new Receiver(offer, staging))
+        {
+            for (ulong index = 0; index < manifest.TotalChunks; index++)
+            {
+                var (data, hash) = Source.ReadChunk(source, manifest, index);
+                Assert.IsType<AcceptChunkResult.Progress>(
+                    initial.AcceptChunk(offer.TransferId, index, initial.BytesWritten, data, hash));
+            }
+            Assert.Equal(manifest.TotalBytes, initial.DurableOffset);
+        }
+
+        using var reopened = new Receiver(offer, staging, manifest.TotalBytes);
+        Assert.Equal(manifest.TotalChunks, reopened.NextChunkIndex);
+        var frames = new List<Envelope>();
+        var result = await new Sender().SendFileAsync(source, manifest, offer.TransferId, 1, manifest.TotalBytes,
+            2, 2048, (env, _) => { frames.Add(env); return Task.CompletedTask; },
+            _ => Task.FromResult<Envelope?>(null),
+            (_, _) => throw new InvalidOperationException("Resume must preserve the journal."), CancellationToken.None);
+        Assert.False(result.Completed);
+        Assert.Equal(0UL, result.BytesSent);
+        var finish = Assert.IsType<Finish>(Assert.Single(frames).Payload);
+        Assert.Null(reopened.FinalizeAndVerify(finish));
+    }
+
+    [Theory]
+    [InlineData(1023)]
+    [InlineData(2279)]
+    public async Task ResumeOutsideChunkBoundary_LeavesStagingUntouched(int offset)
+    {
+        string path = Path.Combine(_srcDir, "resume.bin");
+        byte[] data = GenerateDeterministicBytes(2278);
+        File.WriteAllBytes(path, data);
+        var source = new FileSourceDescriptor(path);
+        var manifest = Assert.IsType<SourcePrepareResult.Resumable>(Source.Prepare(source, chunkBytes: 1024)).Manifest;
+        var offer = MakeOffer("tx-invalid", "resume.bin", manifest);
+        var staging = Assert.IsType<ReserveResult.Reserved>(Inbox.Reserve(offer, MakeTarget())).Handle;
+        File.WriteAllBytes(staging.StagingPath, data);
+        var result = await new Sender().SendFileAsync(source, manifest, offer.TransferId, 1, (ulong)offset,
+            2, 2048, (_, _) => throw new InvalidOperationException("Invalid resume sent a frame."),
+            _ => throw new InvalidOperationException("Invalid resume read a frame."),
+            (_, _) => throw new InvalidOperationException("Invalid resume changed the journal."), CancellationToken.None);
+        Assert.Equal(ErrorCode.ErrorInvalidOffset, result.ErrorCode);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new Receiver(offer, staging, (ulong)offset));
+        Assert.Equal(data, File.ReadAllBytes(staging.StagingPath));
+    }
+
     [Fact]
-    public void ReceiverAndSender_WindowCorruption_DurableOffset_CancelInterleave_AndZeroByte()
+    public void ResumeWithTruncatedStaging_RejectsMissingBytes()
+    {
+        byte[] data = GenerateDeterministicBytes(500);
+        string path = Path.Combine(_srcDir, "short.bin");
+        File.WriteAllBytes(path, data);
+        var manifest = Assert.IsType<SourcePrepareResult.Resumable>(Source.Prepare(new FileSourceDescriptor(path))).Manifest;
+        var offer = MakeOffer("tx-short", "short.bin", manifest);
+        var staging = Assert.IsType<ReserveResult.Reserved>(Inbox.Reserve(offer, MakeTarget())).Handle;
+        File.WriteAllBytes(staging.StagingPath, data[..^1]);
+        Assert.Throws<InvalidDataException>(() => new Receiver(offer, staging, offer.TotalBytes));
+        Assert.Equal(data[..^1], File.ReadAllBytes(staging.StagingPath));
+    }
+
+    [Fact]
+    public async Task Sender_RejectsUnconfirmedDeliveryAndImpossibleProgress()
+    {
+        string path = Path.Combine(_srcDir, "window.bin");
+        File.WriteAllBytes(path, GenerateDeterministicBytes(4500));
+        var source = new FileSourceDescriptor(path);
+        var manifest = Assert.IsType<SourcePrepareResult.Resumable>(Source.Prepare(source, chunkBytes: 1024)).Manifest;
+        const string id = "tx-window";
+        var accept = new OfferReply(id, OfferDecision.OfferAccept);
+        var receipt = new Receipt(id, manifest.ExpectedFileSha256, manifest.TotalBytes, 1);
+        async Task<SenderSendResult> Run(params EnvelopePayload[] replies)
+        {
+            var pending = new Queue<EnvelopePayload>(replies);
+            ulong seq = 0;
+            bool recorded = false;
+            return await new Sender().SendFileAsync(source, manifest, id, 1, 0, 2, 2048,
+                (_, _) => { Assert.True(recorded); return Task.CompletedTask; },
+                _ => Task.FromResult(pending.TryDequeue(out var reply) ? new Envelope(1, 0, 1, ++seq, reply) : null),
+                (_, _) => { recorded = true; return Task.CompletedTask; }, CancellationToken.None);
+        }
+
+        var declined = await Run(new OfferReply(id, OfferDecision.OfferDecline));
+        Assert.False(declined.Completed);
+        Assert.Equal(0UL, declined.ChunksSent);
+        var unconfirmed = await Run(accept, new ChunkAck(id, AckStatus.AckProgress, 2048, 0));
+        Assert.False(unconfirmed.Completed);
+        Assert.Equal(2UL, unconfirmed.ChunksSent);
+        var impossible = await Run(accept, new ChunkAck(id, AckStatus.AckProgress, 3072, 3072));
+        Assert.Equal(ErrorCode.ErrorInvalidOffset, impossible.ErrorCode);
+        Assert.Equal(2UL, impossible.ChunksSent);
+        var early = await Run(accept, receipt);
+        Assert.Equal(ErrorCode.ErrorInvalidFrame, early.ErrorCode);
+        var first = new ChunkAck(id, AckStatus.AckProgress, 2048, 2048);
+        var second = new ChunkAck(id, AckStatus.AckProgress, 4096, 4096);
+        var missing = await Run(accept, first, second);
+        Assert.False(missing.Completed);
+        Assert.Equal(manifest.TotalBytes, missing.BytesSent);
+        foreach (var wrong in new[] { receipt with { TransferId = "other" }, receipt with { TotalBytes = 0 },
+                     receipt with { FinalFileSha256 = new byte[32] } })
+        {
+            var invalid = await Run(accept, first, second, wrong);
+            Assert.False(invalid.Completed);
+            Assert.NotNull(invalid.ErrorCode);
+        }
+        var duplicate = await Run(new OfferReply(id, OfferDecision.OfferAlreadyCommitted, ExistingReceipt: receipt));
+        Assert.True(duplicate.Completed);
+        Assert.Equal(0UL, duplicate.BytesSent);
+    }
+
+    [Fact]
+    public async Task Sender_CancelPreemptsPendingReply()
+    {
+        string path = Path.Combine(_srcDir, "cancel.bin");
+        File.WriteAllBytes(path, GenerateDeterministicBytes(8));
+        var source = new FileSourceDescriptor(path);
+        var manifest = Assert.IsType<SourcePrepareResult.Resumable>(Source.Prepare(source)).Manifest;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var sender = new Sender();
+        var sent = new List<Envelope>();
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sending = sender.SendFileAsync(source, manifest, "tx", 1, 0, 1, manifest.ChunkBytes,
+            (frame, _) => { sent.Add(frame); return Task.CompletedTask; },
+            async ct =>
+            {
+                waiting.SetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return null;
+            }, (_, _) => Task.CompletedTask, timeout.Token);
+        await waiting.Task.WaitAsync(timeout.Token);
+        sender.EnqueueControlFrame(new Cancel("tx"), 1);
+        var result = await sending.WaitAsync(timeout.Token);
+        Assert.True(result.Canceled);
+        Assert.False(result.Completed);
+        Assert.IsType<Cancel>(sent.Last().Payload);
+        Assert.Equal(0UL, result.BytesSent);
+    }
+
+    [Fact]
+    public async Task ReceiverAndSender_WindowCorruption_DurableOffset_CancelInterleave_AndZeroByte()
     {
         // 1. Valid 0-byte transfer sends zero ChunkData frames and completes cleanly.
         string emptyPath = Path.Combine(_srcDir, "empty.bin");
         File.WriteAllBytes(emptyPath, []);
         var emptySrc = new FileSourceDescriptor(emptyPath);
         var emptyManifest = Assert.IsType<SourcePrepareResult.Resumable>(Source.Prepare(emptySrc)).Manifest;
-        var emptyOffer = MakeOffer("tx-zero", "empty.bin", emptyManifest);
+        var replies = new Queue<Envelope>();
+        replies.Enqueue(new Envelope(1, 0, 1, 1, new OfferReply("tx-zero", OfferDecision.OfferAccept)));
+        replies.Enqueue(new Envelope(1, 0, 1, 2, new Receipt("tx-zero", emptyManifest.ExpectedFileSha256, 0, 1)));
 
         var emptyFrames = new List<Envelope>();
         var sender = new Sender();
         var recordedIds = new List<string>();
-        var sendRes = sender.SendFileAsync(
+        var sendRes = await sender.SendFileAsync(
             emptySrc, emptyManifest, "tx-zero", 1, 0,
             BridgeConstants.MaxWindowChunks, BridgeConstants.MaxWindowBytes,
             (env, _) => { emptyFrames.Add(env); return Task.CompletedTask; },
-            (id, _) => { recordedIds.Add(id); return Task.CompletedTask; }).GetAwaiter().GetResult();
+            _ => Task.FromResult<Envelope?>(replies.Dequeue()),
+            (id, _) => { recordedIds.Add(id); return Task.CompletedTask; }, CancellationToken.None);
 
         Assert.True(sendRes.Completed);
+        Assert.Empty(replies);
         Assert.Equal(["tx-zero"], recordedIds);
         Assert.DoesNotContain(emptyFrames, f => f.Payload is ChunkData);
         Assert.IsType<Offer>(emptyFrames[0].Payload);
@@ -240,10 +393,12 @@ public sealed class TransferTests : IDisposable
         // 3. Interleaved priority Cancel stops Sender before emitting remaining chunks.
         var cancelFrames = new List<Envelope>();
         sender.EnqueueControlFrame(new Cancel("tx-cancel", "user"), streamId: 2);
-        var cancelRes = sender.SendFileAsync(
+        var cancelRes = await sender.SendFileAsync(
             dataSrc, manifest, "tx-cancel", 2, 0,
             BridgeConstants.MaxWindowChunks, BridgeConstants.MaxWindowBytes,
-            (env, _) => { cancelFrames.Add(env); return Task.CompletedTask; }).GetAwaiter().GetResult();
+            (env, _) => { cancelFrames.Add(env); return Task.CompletedTask; },
+            _ => throw new InvalidOperationException("Cancel should preempt waiting for a reply."),
+            (_, _) => Task.CompletedTask, CancellationToken.None);
 
         Assert.True(cancelRes.Canceled);
         Assert.False(cancelRes.Completed);
@@ -379,6 +534,65 @@ public sealed class TransferTests : IDisposable
     }
 
     [Fact]
+    public void Journal_RepeatedOfferCannotResetProgressOrReviveCancellation()
+    {
+        var journal = new Journal(new InMemoryJournalDatabase());
+        byte[] data = GenerateDeterministicBytes(1024);
+        byte[] hash = SHA256.HashData(data);
+        var offer = new Offer("tx", "replay.bin", 1024, 1024, 1, hash, hash, SourceMode.SourceResumable, 1);
+        var handle = Assert.IsType<ReserveResult.Reserved>(Inbox.Reserve(offer, MakeTarget())).Handle;
+        journal.RecordStaging("peer", offer, handle);
+        File.WriteAllBytes(handle.StagingPath, data);
+        journal.AdvanceDurableOffset("peer", "tx", 1024, Convert.ToHexString(hash));
+        journal.RecordStaging("peer", offer, handle);
+        Assert.Equal(1024UL, Assert.IsType<RecoveryResult.Resume>(journal.Recover("peer", "tx")).DurableOffsetBytes);
+        Assert.Throws<InvalidOperationException>(() => journal.RecordStaging("peer", offer with { TotalBytes = 777 }, handle));
+        Assert.Equal(CancelOutcome.CancelComplete, journal.RequestCancel("peer", "tx").Outcome);
+        Assert.Throws<InvalidOperationException>(() => journal.RecordStaging("peer", offer, handle));
+        Assert.Throws<InvalidOperationException>(() => journal.RecordPrepared("peer", "tx", hash));
+        Assert.Throws<InvalidOperationException>(() => journal.RecordCommitted("peer", "tx", hash, 1024));
+        Assert.IsType<RecoveryResult.Canceled>(journal.Recover("peer", "tx"));
+    }
+
+    [Fact]
+    public void Journal_ResumeRequiresProofOfPreviouslyWrittenBytes()
+    {
+        var journal = new Journal(new InMemoryJournalDatabase());
+        byte[] data = GenerateDeterministicBytes(2048);
+        byte[] hash = SHA256.HashData(data);
+        var offer = new Offer("tx", "resume.bin", 2048, 1024, 2, hash, hash, SourceMode.SourceResumable, 1);
+        var handle = Assert.IsType<ReserveResult.Reserved>(Inbox.Reserve(offer, MakeTarget())).Handle;
+        journal.RecordStaging("peer", offer, handle);
+        File.WriteAllBytes(handle.StagingPath, data);
+        journal.AdvanceDurableOffset("peer", "tx", 1024);
+        Assert.Equal(1024UL, Assert.IsType<RecoveryResult.Resume>(journal.Recover("peer", "tx")).DurableOffsetBytes);
+        journal.AdvanceDurableOffset("peer", "tx", 2048);
+        Assert.Equal(2048UL, Assert.IsType<RecoveryResult.Resume>(journal.Recover("peer", "tx")).DurableOffsetBytes);
+        data[0] ^= 1;
+        File.WriteAllBytes(handle.StagingPath, data);
+        var review = Assert.IsType<RecoveryResult.Review>(journal.Recover("peer", "tx"));
+        Assert.Equal(ReviewReason.ReviewCorruptPrefix, review.Reason);
+        Assert.False(File.Exists(handle.FinalPath));
+    }
+
+    [Fact]
+    public void Journal_CancellationWaitsForSuccessfulCleanup()
+    {
+        var journal = new Journal(new InMemoryJournalDatabase());
+        byte[] hash = SHA256.HashData([]);
+        var offer = new Offer("tx", "busy.bin", 0, 1024, 0, hash, hash, SourceMode.SourceResumable, 1);
+        var handle = Assert.IsType<ReserveResult.Reserved>(Inbox.Reserve(offer, MakeTarget())).Handle;
+        journal.RecordStaging("peer", offer, handle);
+        using (File.Open(handle.StagingPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(CancelOutcome.CancelReview, journal.RequestCancel("peer", "tx").Outcome);
+            Assert.True(File.Exists(handle.StagingPath));
+        }
+        Assert.IsType<RecoveryResult.CompleteCancel>(journal.Recover("peer", "tx"));
+        Assert.False(File.Exists(handle.StagingPath));
+    }
+
+    [Fact]
     public void Journal_ReceiptEviction501_AndForeignPeerConflict()
     {
         var ev = RecoveryDoc.RootElement.GetProperty("receipt_eviction_vectors");
@@ -397,6 +611,7 @@ public sealed class TransferTests : IDisposable
             var offer = new Offer(txId, $"{txId}.bin", 0, BridgeConstants.DefaultChunkBytes, 0, dummySha, dummySha, SourceMode.SourceResumable, 1);
             var handle = new StagingHandle(txId, Path.Combine(_stagingDir, txId), Path.Combine(_inboxDir, txId), $"{txId}.bin", 0, new FileObjectIdentity(1, 1, (ulong)i, 0, true));
             journal.RecordStaging(owner, offer, handle);
+            journal.RecordPrepared(owner, txId, dummySha);
             journal.RecordCommitted(owner, txId, dummySha, 0);
         }
 

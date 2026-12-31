@@ -180,8 +180,8 @@ object Inbox {
             if (!stagingDir.exists() && !stagingDir.mkdirs()) {
                 return ReserveResult.Blocked(ErrorCode.ERROR_DESTINATION_BLOCKED, "failed to create staging directory")
             }
-            if (!stagingCandidate.exists() && !stagingCandidate.createNewFile()) {
-                return ReserveResult.Blocked(ErrorCode.ERROR_DESTINATION_BLOCKED, "failed to create staging file")
+            if (!stagingCandidate.createNewFile()) {
+                return ReserveResult.Blocked(ErrorCode.ERROR_DESTINATION_BLOCKED, "Staging file already exists. Check transfer status before retrying.")
             }
         } catch (e: IOException) {
             return ReserveResult.Blocked(ErrorCode.ERROR_DESTINATION_BLOCKED, "cannot reserve staging file: ${e.message}")

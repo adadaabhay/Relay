@@ -30,8 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * G0 0.3 Lifecycle Probe foreground service.
  * - Uses START_NOT_STICKY so explicit user Stop or process kill NEVER auto-restarts.
- * - Paces a deterministic fixture so 60s Wi-Fi drop, screen off, Stop, or kill occur mid-transfer.
- * - Tracks notification lifetime, selected network, last confirmed byte, and stop reason.
+ * - Simulates activity while testing screen off, network changes, Stop and process death.
+ * - Tracks notification lifetime, selected network and stop reason.
  * - Handles API 35+ onTimeout(startId, fgsType) cleanly (F06).
  */
 class TransferProbeService : Service() {
@@ -75,7 +75,7 @@ class TransferProbeService : Service() {
         val totalBytes = intent.getLongExtra(EXTRA_TOTAL_BYTES, DEFAULT_PACED_TOTAL_BYTES)
         val chunkBytes = intent.getLongExtra(EXTRA_CHUNK_BYTES, DEFAULT_PACED_CHUNK_BYTES)
         val paceDelayMs = intent.getLongExtra(EXTRA_PACE_DELAY_MS, DEFAULT_PACE_DELAY_MS)
-        val direction = if (action == ACTION_START_SEND) "SEND" else "ACCEPT"
+        val direction = if (action == ACTION_START_SEND) "Simulated send" else "Simulated receive"
 
         val notifPermissionGranted = hasPostNotificationPermission()
         val notification = buildNotification("$direction active — 0 / ${totalBytes / (1024 * 1024)} MiB")
@@ -91,7 +91,7 @@ class TransferProbeService : Service() {
             running = true,
             lastStopReason = "NONE",
             explicitUserStop = false,
-            lastConfirmedByte = 0L,
+            simulatedBytes = 0L,
             notificationShownAt = notificationShownAtMillis,
             notificationRemovedAt = 0L,
             networkSummary = networkTracker.snapshot().summary,
@@ -99,22 +99,22 @@ class TransferProbeService : Service() {
 
         workerJob?.cancel()
         workerJob = serviceScope.launch {
-            var confirmed = 0L
-            while (isActive && !stoppedExplicitly.get() && confirmed < totalBytes) {
+            var simulated = 0L
+            while (isActive && !stoppedExplicitly.get() && simulated < totalBytes) {
                 delay(paceDelayMs)
                 if (!isActive || stoppedExplicitly.get()) break
-                confirmed = minOf(totalBytes, confirmed + chunkBytes)
-                persistState(lastConfirmedByte = confirmed)
+                simulated = minOf(totalBytes, simulated + chunkBytes)
+                persistState(simulatedBytes = simulated)
                 eventLog.record(
                     "PACE",
-                    "$direction confirmed=$confirmed/$totalBytes net=${networkTracker.snapshot().primaryKind}",
+                    "$direction simulated=$simulated/$totalBytes net=${networkTracker.snapshot().primaryKind}",
                 )
-                updateNotification("$direction — ${confirmed / (1024 * 1024)} / ${totalBytes / (1024 * 1024)} MiB")
+                updateNotification("$direction — ${simulated / (1024 * 1024)} / ${totalBytes / (1024 * 1024)} MiB")
             }
 
-            if (confirmed >= totalBytes && !stoppedExplicitly.get()) {
-                eventLog.record("FGS", "$direction completed cleanly at $confirmed bytes")
-                finishAndStop("COMPLETED")
+            if (simulated >= totalBytes && !stoppedExplicitly.get()) {
+                eventLog.record("FGS", "$direction completed cleanly at $simulated bytes")
+                finishAndStop("SIMULATION_COMPLETED")
             }
         }
 
@@ -234,7 +234,7 @@ class TransferProbeService : Service() {
         running: Boolean? = null,
         lastStopReason: String? = null,
         explicitUserStop: Boolean? = null,
-        lastConfirmedByte: Long? = null,
+        simulatedBytes: Long? = null,
         notificationShownAt: Long? = null,
         notificationRemovedAt: Long? = null,
         networkSummary: String? = null,
@@ -243,7 +243,7 @@ class TransferProbeService : Service() {
         running?.let { prefs.putBoolean(KEY_RUNNING, it) }
         lastStopReason?.let { prefs.putString(KEY_STOP_REASON, it) }
         explicitUserStop?.let { prefs.putBoolean(KEY_EXPLICIT_USER_STOP, it) }
-        lastConfirmedByte?.let { prefs.putLong(KEY_LAST_CONFIRMED_BYTE, it) }
+        simulatedBytes?.let { prefs.putLong(KEY_SIMULATED_BYTES, it) }
         notificationShownAt?.let { prefs.putLong(KEY_NOTIF_SHOWN_AT, it) }
         notificationRemovedAt?.let { prefs.putLong(KEY_NOTIF_REMOVED_AT, it) }
         networkSummary?.let { prefs.putString(KEY_NETWORK_SUMMARY, it) }
@@ -269,7 +269,7 @@ class TransferProbeService : Service() {
         const val KEY_RUNNING = "running"
         const val KEY_STOP_REASON = "stop_reason"
         const val KEY_EXPLICIT_USER_STOP = "explicit_user_stop"
-        const val KEY_LAST_CONFIRMED_BYTE = "last_confirmed_byte"
+        const val KEY_SIMULATED_BYTES = "simulated_bytes"
         const val KEY_NOTIF_SHOWN_AT = "notif_shown_at"
         const val KEY_NOTIF_REMOVED_AT = "notif_removed_at"
         const val KEY_NETWORK_SUMMARY = "network_summary"

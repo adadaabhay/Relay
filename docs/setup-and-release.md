@@ -1,4 +1,4 @@
-# SilentBridge · Environment Setup, Verification & Release Guide
+# Relay · Environment Setup, Verification & Release Guide
 
 This document lists exact commands to install missing toolchains, run G0–G7 verification, and prepare/rollback a release once authorized. **Do not** run installs, alter firewall/power policy, sign with production keys, or publish without explicit approval.
 
@@ -26,16 +26,10 @@ winget install --id Microsoft.DotNet.SDK.10 -e
 winget install --id EclipseAdoptium.Temurin.17.JDK -e
 winget install --id Google.AndroidStudio -e      # Install Android SDK API 35 + build-tools;35.0.0 via SDK Manager
 winget install --id Google.PlatformTools -e      # Standalone adb.exe if not using Android Studio SDK path
-winget install --id Gradle.Gradle -e             # Used once to bootstrap gradle-wrapper.jar (8.11.1)
 winget install --id Google.Protobuf -e           # Standalone protoc.exe (alternative to uvx grpcio-tools)
 ```
 
-After installing JDK 17 + Gradle, generate the committed Gradle wrapper JAR/scripts (offline bootstrapping is blocked without Gradle/network):
-
-```powershell
-gradle -p .\spike\android-probe wrapper --gradle-version 8.11.1
-gradle -p .\android wrapper --gradle-version 8.11.1
-```
+Both Android projects include the Gradle 8.11.1 wrapper. Use their respective `gradlew.bat` scripts from the repository root.
 
 For future generated bindings in place of the self-contained codecs:
 - **Windows (`SilentBridge.Core`):** wire `Grpc.Tools` NuGet (or `protoc --csharp_out`) into `SilentBridge.Core.csproj` and swap the adapter inside `Protocol/ProtoCodec.cs`.
@@ -80,6 +74,21 @@ dotnet.exe test .\windows\SilentBridge.slnx -c Release --no-build
 # Physical Android target ONLY:
 .\android\gradlew.bat -p .\android :app:connectedDebugAndroidTest
 ```
+
+### Relay round trip on a physical phone
+
+Use a dedicated debug installation with an empty app Keystore and one USB-authorized Android device. The runner supplies test approvals, creates temporary identities, and verifies a generated file in both directions. For a 7 GB run allow at least 16 GB free on Windows and 8 GB on the phone.
+
+```powershell
+.\android\gradlew.bat -p .\android :app:assembleDebug :app:assembleDebugAndroidTest
+adb -d install -r -t .\android\app\build\outputs\apk\debug\app-debug.apk
+adb -d install -r -t .\android\app\build\outputs\apk\androidTest\debug\app-debug-androidTest.apk
+dotnet run --project .\spike\wifi-test -c Release -- adb.exe 127.0.0.1 127.0.0.1 1048576 0
+```
+
+The arguments after `--` are the ADB executable, phone IPv4 address, PC IPv4 address, file length in bytes and the requested disconnect offset. Two loopback addresses select USB forwarding. To test Wi-Fi, supply the phone and PC addresses on the same trusted LAN. Keep USB connected for instrumentation.
+
+Require `PASS verified round trip, both test peers revoked`. Use `7000000000 0` for the 7 GB run. For recovery, use `167772161` bytes with a disconnect offset of `16777217`, `83886081` or `150994945`. The runner waits 60 seconds, reconnects and checks the saved offset.
 
 ### Idle, Power & Whole-File Hash Checks
 

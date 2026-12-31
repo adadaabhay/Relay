@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SilentBridge"
+rootProject.name = "Relay"
 include(":app")

@@ -1,6 +1,6 @@
-# SilentBridge Cross-Language Wire Test Vectors (`spec/vectors/`)
+# Relay Cross-Language Wire Test Vectors (`spec/vectors/`)
 
-Both clients use the same test fixtures for [the SilentBridge protocol](../../proto/bridge.proto).
+Both clients use the same test fixtures for [the Relay protocol](../../proto/bridge.proto).
 
 ## Files
 

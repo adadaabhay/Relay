@@ -152,7 +152,8 @@ class AndroidKeystoreIdentity(
                 KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,
             )
                 .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-                .setDigests(KeyProperties.DIGEST_SHA256)
+                // TLS signs a precomputed digest. Certificate generation still uses SHA-256.
+                .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_NONE)
                 .setCertificateSubject(subject)
                 .setCertificateSerialNumber(BigInteger.ONE)
                 .setCertificateNotBefore(notBefore)

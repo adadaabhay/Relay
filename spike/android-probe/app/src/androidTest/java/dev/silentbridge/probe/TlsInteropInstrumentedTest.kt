@@ -1,6 +1,8 @@
 package dev.silentbridge.probe
 
+import android.os.Bundle
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.silentbridge.probe.core.DeterministicGenerator
 import dev.silentbridge.probe.tls.EphemeralIdentity
 import dev.silentbridge.probe.tls.TlsProbeTransport
@@ -9,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
@@ -60,8 +63,10 @@ class TlsInteropInstrumentedTest {
             )
             val serverResult = serverFuture.get(15, TimeUnit.SECONDS)
 
-            assertTrue(clientResult.detail, clientResult.passed)
-            assertTrue(serverResult.detail, serverResult.passed)
+            assertTrue(
+                "${clientResult.detail} / ${serverResult.detail}",
+                clientResult.passed && serverResult.passed,
+            )
             assertNotNull(clientResult.negotiatedProtocol)
             assertEquals(DeterministicGenerator.TLS_FIXTURE_SIZE_BYTES, clientResult.sentBytes)
             assertEquals(DeterministicGenerator.TLS_FIXTURE_SIZE_BYTES, clientResult.receivedBytes)
@@ -70,6 +75,36 @@ class TlsInteropInstrumentedTest {
         } finally {
             exec.shutdownNow()
         }
+    }
+
+    @Test
+    fun probeIdentitySurvivesReload() {
+        val identity = EphemeralIdentity.loadOrCreate()
+        assertEquals(identity.fingerprintHex, EphemeralIdentity.loadOrCreate().fingerprintHex)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("relayPin", identity.fingerprintHex)
+            putString("keyBacking", identity.hardwareBackingSummary)
+        })
+    }
+
+    @Test
+    fun exchangeWithWindowsOverAdb() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.containsKey("relayPort") || args.containsKey("relayPeer"))
+        val result = TlsProbeTransport.runClientExchange(
+            identity = EphemeralIdentity.loadOrCreate(),
+            host = "127.0.0.1",
+            port = requireNotNull(args.getString("relayPort")).toInt(),
+            expectedPeerFingerprintHex = requireNotNull(args.getString("relayPeer")),
+        )
+        assertTrue(result.detail, result.passed)
+        assertEquals(DeterministicGenerator.TLS_FIXTURE_SIZE_BYTES, result.sentBytes)
+        assertEquals(DeterministicGenerator.TLS_FIXTURE_SIZE_BYTES, result.receivedBytes)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("sentHash", result.sentSha256Hex)
+            putString("receivedHash", result.receivedSha256Hex)
+            putString("protocol", result.negotiatedProtocol)
+        })
     }
 
     @Test

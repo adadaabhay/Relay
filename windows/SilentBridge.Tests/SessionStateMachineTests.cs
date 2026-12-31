@@ -65,7 +65,7 @@ public sealed class SessionStateMachineTests
             (ctx, var fx) = SessionStateMachine.Transition(ctx, new SessionEvent.LinkLost($"drop-{attempt}"));
             Assert.Equal(SessionState.RetryWait, ctx.State);
             Assert.Equal(attempt, ctx.ReconnectAttempts);
-            Assert.Equal(1, fx.OfType<SessionEffect.StartRetryTimer>().Count());
+            Assert.Single(fx.OfType<SessionEffect.StartRetryTimer>());
 
             (ctx, _) = SessionStateMachine.Transition(ctx, new SessionEvent.RetryTimerFired());
             (ctx, _) = SessionStateMachine.Transition(ctx, new SessionEvent.EndpointResolved(Ep));

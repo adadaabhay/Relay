@@ -135,6 +135,34 @@ class StorageProbeRunner(
         var checkpointOffset = 0L
         var reopenedVerified = 0L
 
+        fun report(
+            outcome: Outcome,
+            publishedBytes: Long,
+            expected: String?,
+            observed: String?,
+            publishedRef: String?,
+            detail: String,
+        ): StorageProbeReport = buildReport(
+            testName = "storage_app_private",
+            storagePath = StoragePath.APP_PRIVATE,
+            outcome = outcome,
+            state = state,
+            requestedBytes = totalBytes,
+            checkpointOffset = checkpointOffset,
+            reopenedVerified = reopenedVerified,
+            publishedBytes = publishedBytes,
+            expectedSha256 = expected,
+            observedSha256 = observed,
+            publishedRef = publishedRef,
+            writeNanos = writeNanos,
+            resumeWriteNanos = resumeWriteNanos,
+            flushNanos = flushNanos,
+            hashNanos = hashNanos,
+            publishNanos = publishNanos,
+            totalNanos = System.nanoTime() - tStart,
+            detail = detail,
+        )
+
         try {
             // Preflight space check (F09).
             val available = availableSpaceBytes(stagingDir)
@@ -143,26 +171,7 @@ class StorageProbeRunner(
                     state,
                     StageEvent.PreflightFailed("Insufficient space: available=$available, required=${totalBytes + safetyMargin}"),
                 )
-                return buildReport(
-                    testName = "storage_app_private",
-                    storagePath = StoragePath.APP_PRIVATE,
-                    outcome = Outcome.BLOCKED,
-                    state = state,
-                    requestedBytes = totalBytes,
-                    checkpointOffset = 0L,
-                    reopenedVerified = 0L,
-                    publishedBytes = 0L,
-                    expectedSha256 = null,
-                    observedSha256 = null,
-                    publishedRef = null,
-                    writeNanos = 0L,
-                    resumeWriteNanos = 0L,
-                    flushNanos = 0L,
-                    hashNanos = 0L,
-                    publishNanos = 0L,
-                    totalNanos = System.nanoTime() - tStart,
-                    detail = state.reason ?: "Preflight failed",
-                )
+                return report(Outcome.BLOCKED, 0L, null, null, null, state.reason ?: "Preflight failed")
             }
             state = StagingStateMachine.transition(state, StageEvent.PreflightPassed)
 
@@ -211,26 +220,7 @@ class StorageProbeRunner(
                 )
                 stagingFile.delete()
                 checkpointFile.delete()
-                return buildReport(
-                    testName = "storage_app_private",
-                    storagePath = StoragePath.APP_PRIVATE,
-                    outcome = Outcome.FAIL,
-                    state = state,
-                    requestedBytes = totalBytes,
-                    checkpointOffset = checkpointOffset,
-                    reopenedVerified = actualLen,
-                    publishedBytes = 0L,
-                    expectedSha256 = null,
-                    observedSha256 = null,
-                    publishedRef = null,
-                    writeNanos = writeNanos,
-                    resumeWriteNanos = 0L,
-                    flushNanos = flushNanos,
-                    hashNanos = 0L,
-                    publishNanos = 0L,
-                    totalNanos = System.nanoTime() - tStart,
-                    detail = state.reason ?: "Resume validation failed",
-                )
+                return report(Outcome.FAIL, 0L, null, null, null, state.reason ?: "Resume validation failed")
             }
             val ph0 = System.nanoTime()
             val (prefixReadLen, reopenedPrefixHash) = Sha256Helper.hashFile(
@@ -250,25 +240,13 @@ class StorageProbeRunner(
                 )
                 stagingFile.delete()
                 checkpointFile.delete()
-                return buildReport(
-                    testName = "storage_app_private",
-                    storagePath = StoragePath.APP_PRIVATE,
-                    outcome = Outcome.FAIL,
-                    state = state,
-                    requestedBytes = totalBytes,
-                    checkpointOffset = checkpointOffset,
-                    reopenedVerified = prefixReadLen,
-                    publishedBytes = 0L,
-                    expectedSha256 = checkpointMeta.prefixSha256Hex,
-                    observedSha256 = reopenedPrefixHash,
-                    publishedRef = null,
-                    writeNanos = writeNanos,
-                    resumeWriteNanos = 0L,
-                    flushNanos = flushNanos,
-                    hashNanos = hashNanos,
-                    publishNanos = 0L,
-                    totalNanos = System.nanoTime() - tStart,
-                    detail = state.reason ?: "Prefix SHA-256 mismatch on reopen",
+                return report(
+                    Outcome.FAIL,
+                    0L,
+                    checkpointMeta.prefixSha256Hex,
+                    reopenedPrefixHash,
+                    null,
+                    state.reason ?: "Prefix SHA-256 mismatch on reopen",
                 )
             }
             reopenedVerified = persistedOffset
@@ -311,26 +289,7 @@ class StorageProbeRunner(
                 )
                 stagingFile.delete()
                 checkpointFile.delete()
-                return buildReport(
-                    testName = "storage_app_private",
-                    storagePath = StoragePath.APP_PRIVATE,
-                    outcome = Outcome.FAIL,
-                    state = state,
-                    requestedBytes = totalBytes,
-                    checkpointOffset = checkpointOffset,
-                    reopenedVerified = reopenedVerified,
-                    publishedBytes = stagedLen,
-                    expectedSha256 = expectedHash,
-                    observedSha256 = stagedHash,
-                    publishedRef = null,
-                    writeNanos = writeNanos,
-                    resumeWriteNanos = resumeWriteNanos,
-                    flushNanos = flushNanos,
-                    hashNanos = hashNanos,
-                    publishNanos = 0L,
-                    totalNanos = System.nanoTime() - tStart,
-                    detail = state.reason ?: "Staging digest mismatch",
-                )
+                return report(Outcome.FAIL, 0L, expectedHash, stagedHash, null, state.reason ?: "Staging digest mismatch")
             }
             state = StagingStateMachine.transition(state, StageEvent.HashVerified(stagedHash))
             state = StagingStateMachine.transition(state, StageEvent.PrepareCommit)
@@ -342,26 +301,7 @@ class StorageProbeRunner(
                     state,
                     StageEvent.PublishFailed("Destination already exists: ${finalFile.name}"),
                 )
-                return buildReport(
-                    testName = "storage_app_private",
-                    storagePath = StoragePath.APP_PRIVATE,
-                    outcome = Outcome.FAIL,
-                    state = state,
-                    requestedBytes = totalBytes,
-                    checkpointOffset = checkpointOffset,
-                    reopenedVerified = reopenedVerified,
-                    publishedBytes = 0L,
-                    expectedSha256 = expectedHash,
-                    observedSha256 = stagedHash,
-                    publishedRef = null,
-                    writeNanos = writeNanos,
-                    resumeWriteNanos = resumeWriteNanos,
-                    flushNanos = flushNanos,
-                    hashNanos = hashNanos,
-                    publishNanos = 0L,
-                    totalNanos = System.nanoTime() - tStart,
-                    detail = state.reason ?: "Destination already exists",
-                )
+                return report(Outcome.FAIL, 0L, expectedHash, stagedHash, null, state.reason ?: "Destination already exists")
             }
             val p0 = System.nanoTime()
             val renamed = stagingFile.renameTo(finalFile)
@@ -373,26 +313,7 @@ class StorageProbeRunner(
                 )
                 stagingFile.delete()
                 checkpointFile.delete()
-                return buildReport(
-                    testName = "storage_app_private",
-                    storagePath = StoragePath.APP_PRIVATE,
-                    outcome = Outcome.FAIL,
-                    state = state,
-                    requestedBytes = totalBytes,
-                    checkpointOffset = checkpointOffset,
-                    reopenedVerified = reopenedVerified,
-                    publishedBytes = 0L,
-                    expectedSha256 = expectedHash,
-                    observedSha256 = stagedHash,
-                    publishedRef = null,
-                    writeNanos = writeNanos,
-                    resumeWriteNanos = resumeWriteNanos,
-                    flushNanos = flushNanos,
-                    hashNanos = hashNanos,
-                    publishNanos = publishNanos,
-                    totalNanos = System.nanoTime() - tStart,
-                    detail = state.reason ?: "Rename failed",
-                )
+                return report(Outcome.FAIL, 0L, expectedHash, stagedHash, null, state.reason ?: "Rename failed")
             }
             state = StagingStateMachine.transition(state, StageEvent.PublishSucceeded(finalFile.absolutePath))
             checkpointFile.delete()
@@ -406,51 +327,27 @@ class StorageProbeRunner(
                 Sha256Helper.equalsConstantTimeHex(publishedHash, expectedHash)
 
             if (cleanupPublishedAfterVerify) {
-                finalFile.delete()
+                check(finalFile.delete()) { "Verified file cleanup failed" }
             }
 
-            return buildReport(
-                testName = "storage_app_private",
-                storagePath = StoragePath.APP_PRIVATE,
-                outcome = if (matched) Outcome.PASS else Outcome.FAIL,
-                state = state,
-                requestedBytes = totalBytes,
-                checkpointOffset = checkpointOffset,
-                reopenedVerified = reopenedVerified,
-                publishedBytes = publishedLen,
-                expectedSha256 = expectedHash,
-                observedSha256 = publishedHash,
-                publishedRef = if (cleanupPublishedAfterVerify) "${finalFile.name} (cleaned)" else finalFile.absolutePath,
-                writeNanos = writeNanos,
-                resumeWriteNanos = resumeWriteNanos,
-                flushNanos = flushNanos,
-                hashNanos = hashNanos,
-                publishNanos = publishNanos,
-                totalNanos = System.nanoTime() - tStart,
-                detail = if (matched) "App-private publish verified" else "Published file hash mismatch",
+            return report(
+                if (matched) Outcome.PASS else Outcome.FAIL,
+                publishedLen,
+                expectedHash,
+                publishedHash,
+                if (cleanupPublishedAfterVerify) "${finalFile.name} (cleaned)" else finalFile.absolutePath,
+                if (matched) "App-private publish verified" else "Published file hash mismatch",
             )
         } catch (e: Exception) {
             stagingFile.delete()
             checkpointFile.delete()
-            return buildReport(
-                testName = "storage_app_private",
-                storagePath = StoragePath.APP_PRIVATE,
-                outcome = Outcome.FAIL,
-                state = state,
-                requestedBytes = totalBytes,
-                checkpointOffset = checkpointOffset,
-                reopenedVerified = reopenedVerified,
-                publishedBytes = 0L,
-                expectedSha256 = expectedSha256Override,
-                observedSha256 = null,
-                publishedRef = null,
-                writeNanos = writeNanos,
-                resumeWriteNanos = resumeWriteNanos,
-                flushNanos = flushNanos,
-                hashNanos = hashNanos,
-                publishNanos = publishNanos,
-                totalNanos = System.nanoTime() - tStart,
-                detail = "Exception: ${e::class.simpleName}: ${e.message}",
+            return report(
+                Outcome.FAIL,
+                0L,
+                expectedSha256Override,
+                null,
+                null,
+                "Exception: ${e::class.simpleName}: ${e.message}",
             )
         }
     }
@@ -539,7 +436,7 @@ class StorageProbeRunner(
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SilentBridgeProbe")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/RelayProbe")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             createdUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -578,6 +475,15 @@ class StorageProbeRunner(
             // Phase 2: reopen pending URI via ParcelFileDescriptor "rw" and seek to durable offset.
             val checkpointMeta = readCheckpointMeta(checkpointFile)
             val persistedOffset = checkpointMeta.offsetBytes
+            val prefixStart = System.nanoTime()
+            val (length, digest) = resolver.openInputStream(createdUri).use { input ->
+                checkNotNull(input) { "Cannot read pending item on reopen" }
+                Sha256Helper.hashStream(input, persistedOffset, chunkSizeBytes)
+            }
+            hashNanos += System.nanoTime() - prefixStart
+            check(length == persistedOffset && Sha256Helper.equalsConstantTimeHex(digest, checkpointMeta.prefixSha256Hex)) {
+                "MediaStore checkpoint content changed before resume"
+            }
             resolver.openFileDescriptor(createdUri, "rw").use { pfd ->
                 requireNotNull(pfd) { "openFileDescriptor(rw) returned null on reopen" }
                 FileOutputStream(pfd.fileDescriptor).use { fos ->
@@ -647,7 +553,7 @@ class StorageProbeRunner(
             val matched = pubLen == totalBytes && Sha256Helper.equalsConstantTimeHex(pubHash, expectedHash)
 
             if (cleanupPublishedAfterVerify) {
-                resolver.delete(createdUri, null, null)
+                check(resolver.delete(createdUri, null, null) == 1) { "Verified item cleanup failed" }
             }
 
             return buildReport(

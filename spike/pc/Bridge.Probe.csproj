@@ -8,6 +8,6 @@
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <AssemblyName>Bridge.Probe</AssemblyName>
     <RootNamespace>SilentBridge.Probe</RootNamespace>
-    <Description>Disposable Gate G0 Windows storage and TLS interoperability probe for SilentBridge.</Description>
+    <Description>Disposable Gate G0 Windows storage and TLS interoperability probe for Relay.</Description>
   </PropertyGroup>
 </Project>

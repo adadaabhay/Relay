@@ -20,7 +20,7 @@ object InboxExportGuide {
             visibilityMode = mode,
             survivesUninstall = false,
             exportRecommended = true,
-            userMessage = "Files in app-private storage are deleted if SilentBridge is uninstalled. Export important files first.",
+            userMessage = "Files in app-private storage are deleted if Relay is uninstalled. Export important files first.",
         )
         VisibilityMode.MEDIA_STORE_PENDING -> InboxLifetimeNotice(
             visibilityMode = mode,

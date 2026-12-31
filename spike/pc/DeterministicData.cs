@@ -27,6 +27,7 @@ public static class DeterministicData
     {
         ArgumentOutOfRangeException.ThrowIfNegative(startOffset);
 
+        Span<byte> tmp = stackalloc byte[8];
         int written = 0;
         long currentOffset = startOffset;
 
@@ -44,7 +45,6 @@ public static class DeterministicData
                 continue;
             }
 
-            Span<byte> tmp = stackalloc byte[8];
             BinaryPrimitives.WriteUInt64LittleEndian(tmp, word);
             int copy = Math.Min(8 - intraOffset, destination.Length - written);
             tmp.Slice(intraOffset, copy).CopyTo(destination.Slice(written, copy));

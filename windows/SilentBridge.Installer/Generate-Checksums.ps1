@@ -19,7 +19,7 @@ if (-not (Test-Path -LiteralPath $ArtifactDir)) {
 
 $files = Get-ChildItem -LiteralPath $ArtifactDir -File -Recurse | Sort-Object FullName
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add("# SilentBridge SHA-256 Release Checksums")
+$lines.Add("# Relay SHA-256 Release Checksums")
 $lines.Add("# Generated: $([DateTimeOffset]::UtcNow.ToString('o'))")
 foreach ($f in $files) {
     $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

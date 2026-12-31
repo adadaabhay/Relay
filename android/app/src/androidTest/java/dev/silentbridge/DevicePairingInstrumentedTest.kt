@@ -14,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.security.Signature
 
 /**
  * Physical-device instrumented test scaffold (Gate G1 1.2).
@@ -35,6 +36,16 @@ class DevicePairingInstrumentedTest {
             assertEquals("CN=${BridgeConstants.NEUTRAL_CERT_CN}", report.commonName)
             assertTrue(CertFingerprint.hasNeutralCommonName(identity.certificate()))
             assertEquals(BridgeConstants.DIGEST_BYTES * 2, report.certSha256Hex.length)
+            // Android TLS signs an already computed digest through the Keystore provider.
+            val digest = identity.certificateSha256()
+            val signer = Signature.getInstance("NONEwithECDSA")
+            signer.initSign(identity.privateKey())
+            signer.update(digest)
+            val signature = signer.sign()
+            val verifier = Signature.getInstance("NONEwithECDSA")
+            verifier.initVerify(identity.certificate().publicKey)
+            verifier.update(digest)
+            assertTrue(verifier.verify(signature))
             assertTrue(
                 "Expected backing reported without requiring StrongBox",
                 report.backing in setOf(KeyBacking.STRONGBOX, KeyBacking.TEE, KeyBacking.SOFTWARE, KeyBacking.UNKNOWN),
